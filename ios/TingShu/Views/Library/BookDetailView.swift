@@ -35,6 +35,7 @@ struct BookDetailView: View {
     @State private var rescrapeQuery = ""
     @State private var resumePosition: BookResumePosition?
     @State private var customCoverBook: Book?
+    @State private var showManualScrape = false
     /// 刚打开定位 / 点击「定位上次」时短暂强调脉冲的行（约 1.8s 后淡回常驻高亮）
     @State private var highlightedChapterKey: String?
 
@@ -64,6 +65,11 @@ struct BookDetailView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showManualScrape) {
+            ManualScrapeSheet(bookId: bookId)
+                .environmentObject(env)
+                .environmentObject(store)
+        }
         .alert("改名重刮", isPresented: $showRescrapeAlert) {
             TextField("书名", text: $rescrapeQuery)
             Button("取消", role: .cancel) {}
@@ -141,6 +147,11 @@ struct BookDetailView: View {
 
                 Menu {
                     Button {
+                        showManualScrape = true
+                    } label: {
+                        Label("手动刮削", systemImage: "magnifyingglass")
+                    }
+                    Button {
                         customCoverBook = book
                     } label: {
                         Label("自定义封面", systemImage: "photo")
@@ -149,6 +160,15 @@ struct BookDetailView: View {
                         beginRename(book)
                     } label: {
                         Label("改名重刮", systemImage: "pencil")
+                    }
+                    if store.manualMerge(bookId: book.id) != nil {
+                        Button {
+                            if env.library.splitManualMerge(bookId: book.id) {
+                                env.toasts.show("已拆分为独立目录")
+                            }
+                        } label: {
+                            Label("拆分合并", systemImage: "rectangle.split.2x1")
+                        }
                     }
                     Button {
                         openBrowse(book)

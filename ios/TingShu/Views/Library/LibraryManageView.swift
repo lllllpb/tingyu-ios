@@ -30,7 +30,7 @@ struct LibraryManageView: View {
                     rootsSection(p)
                     sourcesSection(p)
                     toolsSection(p)
-                    Text("书库目录自动递归找书：目录内直接含音频即收拢为 1 本")
+                    Text("书库目录自动递归找书：目录内直接含音频即收拢为 1 本；浏览目录可「多选目录」合并成一本，书籍详情可手动刮削 / 拆分合并")
                         .font(.system(size: 11.5))
                         .foregroundStyle(p.text3)
                         .frame(maxWidth: .infinity, alignment: .center)

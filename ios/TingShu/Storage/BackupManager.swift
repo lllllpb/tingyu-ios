@@ -34,6 +34,7 @@ struct BackupPayload: Codable {
     // 阶段 B：书库绑定与书架（可选，兼容阶段 A 旧备份）
     var libraryRoots: [LibraryRoot]?
     var books: [Book]?
+    var manualMerges: [ManualBookMerge]?
 }
 
 enum BackupError: LocalizedError {

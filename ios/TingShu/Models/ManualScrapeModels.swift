@@ -1,0 +1,137 @@
+import Foundation
+
+/// 手动文件夹合并选择项（保持顺序即卷序）。
+struct FolderMergeSelection: Equatable, Hashable, Identifiable, Sendable {
+    var dirId: String
+    var dirPath: String
+    var name: String
+    var trackCount: Int = 0
+    var totalSize: Int64 = 0
+    var id: String { dirId }
+}
+
+/// 手动合并成书记录：用于撤销拆分并恢复合并前的独立书。
+struct ManualBookMerge: Codable, Hashable, Identifiable, Sendable {
+    var id: String
+    var sourceId: String
+    var mergedBookId: String
+    var volumeDirIds: [String]
+    var previousBooks: [Book]
+    var createdAt: Double
+}
+
+/// 手动刮削：选中候选 → 写入字段；或清空当前书的刮削字段（自动刮削只作预填）。
+enum ManualScrape {
+    static func apply(candidate: AudiobookHit, to book: Book, now: Double, lockCover: Bool = true) -> Book {
+        var out = book
+        let fallback = book.folderName.isEmpty ? book.title : book.folderName
+        if !candidate.title.isEmpty {
+            let safe = AudiobookScraper.safeTitle(scraped: candidate.title, fallback: fallback)
+            if !safe.isEmpty { out.title = safe }
+        }
+        if !candidate.author.isEmpty { out.author = candidate.author }
+        if !candidate.narrator.isEmpty { out.narrator = candidate.narrator }
+        if !candidate.desc.isEmpty { out.desc = candidate.desc }
+        if !candidate.category.isEmpty { out.category = candidate.category }
+        if !candidate.tags.isEmpty { out.tags = candidate.tags }
+        if let finished = candidate.finished { out.isFinished = finished }
+        out.metaSource = candidate.source.rawValue
+        if !candidate.coverURL.isEmpty {
+            out.coverURL = candidate.coverURL
+            out.coverSource = candidate.source
+        }
+        out.scrapedAt = now
+        if lockCover && !out.coverURL.isEmpty { out.coverLocked = true }
+        return out
+    }
+
+    static func cleared(_ book: Book, now: Double) -> Book {
+        var out = book
+        let folder = book.folderName.isEmpty ? book.title : book.folderName
+        let cleaned = ScrapeNaming.cleanBookTitle(folder)
+        out.title = cleaned.isEmpty ? folder : cleaned
+        out.author = ""
+        out.narrator = ""
+        out.desc = ""
+        out.category = nil
+        out.metaSource = nil
+        out.tags = nil
+        out.isFinished = nil
+        out.coverURL = ""
+        out.coverSource = .vector
+        out.coverLocked = false
+        out.scrapedAt = 0
+        return out
+    }
+}
+
+/// 手动文件夹合并（多选目录 → 一本 → 可撤销拆分）纯逻辑。
+enum ManualFolderMerge {
+    static let rootId = "manual-merge"
+
+    static func mergedDirId(sourceId: String, volumeDirIds: [String]) -> String {
+        let key = volumeDirIds.joined(separator: "|")
+        return "merge-" + String(MD5.hex("\(sourceId)|\(key)").prefix(12))
+    }
+
+    static func makeMergedBook(
+        sourceId: String,
+        parentPath: String,
+        title: String,
+        volumes: [BookVolume],
+        coverItemId: String?,
+        totalSize: Int64,
+        now: Double
+    ) -> Book {
+        let dirId = mergedDirId(sourceId: sourceId, volumeDirIds: volumes.map { $0.dirId })
+        let folder = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = ScrapeNaming.cleanBookTitle(folder)
+        let trackCount = volumes.reduce(0) { $0 + $1.trackCount }
+        return Book(
+            id: Book.makeId(sourceId: sourceId, dirId: dirId),
+            sourceId: sourceId,
+            rootId: rootId,
+            dirId: dirId,
+            dirPath: parentPath,
+            folderName: folder.isEmpty ? cleaned : folder,
+            title: cleaned.isEmpty ? folder : cleaned,
+            coverSource: .vector,
+            coverItemId: coverItemId,
+            trackCount: trackCount,
+            totalSize: totalSize,
+            discoveredAt: now,
+            scrapedAt: 0,
+            volumeDirs: volumes
+        )
+    }
+
+    /// 撤销拆分时对「合并前并非独立书」的分卷补回独立条目；合并前的快照书由 AppStore 恢复。
+    static func individualBooks(record: ManualBookMerge, mergedBook: Book, now: Double) -> [Book] {
+        let sourceId = record.sourceId
+        let volumes = mergedBook.volumeDirs ?? []
+        var out: [Book] = []
+        for v in volumes {
+            let logicalPath = v.dirPath.isEmpty
+                ? LibraryScanner.childDirPath(parent: mergedBook.dirPath, childName: v.name)
+                : v.dirPath
+            let effective = LibraryScanner.effectiveBookName(folderName: v.name, dirPath: logicalPath)
+            let cleaned = ScrapeNaming.cleanBookTitle(effective)
+            let folder = cleaned.isEmpty ? v.name : cleaned
+            out.append(Book(
+                id: Book.makeId(sourceId: sourceId, dirId: v.dirId),
+                sourceId: sourceId,
+                rootId: mergedBook.rootId,
+                dirId: v.dirId,
+                dirPath: logicalPath,
+                folderName: folder,
+                title: folder,
+                coverSource: .vector,
+                trackCount: v.trackCount,
+                totalSize: 0,
+                discoveredAt: now,
+                scrapedAt: 0
+            ))
+        }
+        return out
+    }
+}

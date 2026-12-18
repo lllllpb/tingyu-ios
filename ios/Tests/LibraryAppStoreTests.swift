@@ -131,4 +131,51 @@ final class LibraryAppStoreTests: XCTestCase {
         XCTAssertEqual(router.path.count, 2)
     }
 
+
+    @MainActor
+    func testManualFolderMergePersistsAndUndoRestoresBooks() {
+        let (store, persistence, root) = makeStore(prefix: "ts-manual-merge")
+        defer { try? FileManager.default.removeItem(at: root) }
+        store.addSource(Source(id: "s1", type: .webdav, name: "源1"))
+        let b1 = Book(id: "s1|d1", sourceId: "s1", rootId: "r1", dirId: "d1", folderName: "书A", title: "书A", trackCount: 2)
+        let b2 = Book(id: "s1|d2", sourceId: "s1", rootId: "r1", dirId: "d2", folderName: "书B", title: "书B", trackCount: 3)
+        store.updateBook(b1)
+        store.updateBook(b2)
+        let mergedBook = ManualFolderMerge.makeMergedBook(
+            sourceId: "s1",
+            parentPath: "音书/有声",
+            title: "合集",
+            volumes: [
+                BookVolume(dirId: "d1", dirPath: "音书/有声/书A", name: "书A", trackCount: 2),
+                BookVolume(dirId: "d2", dirPath: "音书/有声/书B", name: "书B", trackCount: 3)
+            ],
+            coverItemId: nil,
+            totalSize: 0,
+            now: 1000
+        )
+        let record = ManualBookMerge(
+            id: mergedBook.id,
+            sourceId: "s1",
+            mergedBookId: mergedBook.id,
+            volumeDirIds: ["d1", "d2"],
+            previousBooks: [b1, b2],
+            createdAt: 1000
+        )
+        store.addManualMerge(book: mergedBook, record: record)
+        XCTAssertEqual(store.books.map { $0.id }, [mergedBook.id])
+        XCTAssertEqual(store.manualMerge(bookId: mergedBook.id)?.volumeDirIds, ["d1", "d2"])
+
+        let reloaded = AppStore(persistence: persistence, keychain: KeychainHelper(service: "ts-test-\(UUID().uuidString)"))
+        XCTAssertEqual(reloaded.manualMerge(bookId: mergedBook.id)?.previousBooks.count, 2)
+        XCTAssertEqual(reloaded.books.map { $0.id }, [mergedBook.id])
+
+        // 重扫时被合并吸收的旧目录不重新出现
+        reloaded.applyScan(rootId: "r1", scanned: [b1, b2], scannedAt: 2000)
+        XCTAssertEqual(reloaded.books.map { $0.id }, [mergedBook.id])
+
+        let removed = reloaded.removeManualMerge(bookId: mergedBook.id)
+        XCTAssertEqual(removed?.previousBooks.count, 2)
+        XCTAssertEqual(Set(reloaded.books.map { $0.id }), Set(["s1|d1", "s1|d2"]))
+        XCTAssertNil(reloaded.manualMerge(bookId: mergedBook.id))
+    }
 }

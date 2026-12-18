@@ -523,6 +523,136 @@ final class AudiobookScraper: @unchecked Sendable {
         selectBest(hits, query: query, requireTitleMatch: true, minimumTrackCount: 0)
     }
 
+    // MARK: - 手动刮削：任意关键词 → 多源候选列表（来源/书名/作者/演播/集数/封面）
+
+    /// 任意关键词并行搜 6 个公开源，返回去重排序后的候选（不自动选唯一命中）。
+    func searchCandidates(keyword: String) async -> [AudiobookHit] {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return [] }
+        async let xm = fetchXimalayaCandidates(kw)
+        async let mv = fetchMissevanCandidates(kw)
+        async let qt = fetchQingtingCandidates(kw)
+        async let wr = fetchWereadCandidates(kw)
+        async let db = fetchDoubanCandidates(kw)
+        async let pc = fetchPodcastCandidates(kw)
+        let xmHits = await xm
+        let mvHits = await mv
+        let qtHits = await qt
+        let wrHits = await wr
+        let dbHits = await db
+        let pcHits = await pc
+        return Self.rankCandidates(xmHits + mvHits + qtHits + wrHits + dbHits + pcHits, query: kw)
+    }
+
+    private func fetchXimalayaCandidates(_ keyword: String) async -> [AudiobookHit] {
+        var hits: [AudiobookHit] = []
+        if let url = Self.endpointURL(Self.ximalayaRevisionEndpoint, query: [
+            URLQueryItem(name: "core", value: "album"),
+            URLQueryItem(name: "kw", value: keyword),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "rows", value: "10")
+        ]), let data = await fetchJSON(url: url, referer: "https://www.ximalaya.com/") {
+            hits = Self.parseXimalaya(data)
+        }
+        if hits.isEmpty, let url = Self.endpointURL(Self.ximalayaEndpoint, query: [
+            URLQueryItem(name: "kw", value: keyword),
+            URLQueryItem(name: "core", value: "album"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "rows", value: "10"),
+            URLQueryItem(name: "device", value: "iPhone")
+        ]), let data = await fetchJSON(url: url, referer: "https://www.ximalaya.com/") {
+            hits = Self.parseXimalaya(data)
+        }
+        return hits.map { var h = $0; h.query = keyword; return h }
+    }
+
+    private func fetchMissevanCandidates(_ keyword: String) async -> [AudiobookHit] {
+        guard let url = Self.endpointURL(Self.missevanEndpoint, query: [
+            URLQueryItem(name: "s", value: keyword),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "size", value: "10")
+        ]), let data = await fetchJSON(url: url, referer: "https://www.missevan.com/") else { return [] }
+        return Self.parseMissevan(data).map { var h = $0; h.query = keyword; return h }
+    }
+
+    private func fetchQingtingCandidates(_ keyword: String) async -> [AudiobookHit] {
+        guard let url = Self.endpointURL(Self.qingtingEndpoint, query: [
+            URLQueryItem(name: "k", value: keyword),
+            URLQueryItem(name: "groups", value: "all"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "pagesize", value: "10")
+        ]), let data = await fetchJSON(url: url, referer: "https://www.qingting.fm/") else { return [] }
+        return Self.parseQingting(data).map { var h = $0; h.query = keyword; return h }
+    }
+
+    private func fetchWereadCandidates(_ keyword: String) async -> [AudiobookHit] {
+        guard let url = Self.endpointURL(Self.wereadEndpoint, query: [
+            URLQueryItem(name: "keyword", value: keyword),
+            URLQueryItem(name: "maxIdx", value: "0"),
+            URLQueryItem(name: "count", value: "10")
+        ]), let data = await fetchJSON(url: url, referer: "https://weread.qq.com/") else { return [] }
+        return Self.parseWeread(data).map { var h = $0; h.query = keyword; return h }
+    }
+
+    private func fetchDoubanCandidates(_ keyword: String) async -> [AudiobookHit] {
+        guard let url = Self.endpointURL(Self.doubanEndpoint, query: [URLQueryItem(name: "q", value: keyword)]),
+              let data = await fetchJSON(url: url, referer: "https://book.douban.com/") else { return [] }
+        return Self.parseDouban(data).map { var h = $0; h.query = keyword; return h }
+    }
+
+    private func fetchPodcastCandidates(_ keyword: String) async -> [AudiobookHit] {
+        guard let url = Self.endpointURL(Self.podcastEndpoint, query: [
+            URLQueryItem(name: "term", value: keyword),
+            URLQueryItem(name: "media", value: "podcast"),
+            URLQueryItem(name: "country", value: "us"),
+            URLQueryItem(name: "limit", value: "10")
+        ]), let data = await fetchJSON(url: url, referer: "https://podcasts.apple.com/") else { return [] }
+        return Self.parsePodcast(data).map { var h = $0; h.query = keyword; return h }
+    }
+
+    static func sourceRank(_ source: CoverSource) -> Int {
+        switch source {
+        case .ximalaya: return 0
+        case .missevan: return 1
+        case .qingting: return 2
+        case .weread: return 3
+        case .douban: return 4
+        case .podcast: return 5
+        default: return 6
+        }
+    }
+
+    /// 候选排序：标题匹配分 + 集数/播放/完结/封面/作者加权，同分按来源优先级与原顺序。
+    static func rankCandidates(_ hits: [AudiobookHit], query: String) -> [AudiobookHit] {
+        var seen = Set<String>()
+        var scored: [(hit: AudiobookHit, score: Double, order: Int)] = []
+        for (idx, raw) in hits.enumerated() {
+            var hit = raw
+            let clean = stripHTML(hit.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !isNoiseTitle(clean) else { continue }
+            hit.title = clean
+            let key = "\(hit.source.rawValue)|\(normalizeKey(clean))|\(hit.albumId)"
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            var score = titleMatchScore(title: clean, query: query)
+            if score <= 0 { score = 1 }
+            if hit.trackCount > 0 { score += min(30.0, log10(Double(hit.trackCount + 1)) * 10) }
+            if hit.playCount > 0 { score += min(25.0, log10(Double(hit.playCount + 1)) * 5) }
+            if hit.finished == true { score += 3 }
+            if !hit.coverURL.isEmpty { score += 4 }
+            if !hit.author.isEmpty { score += 1 }
+            scored.append((hit, score, idx))
+        }
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            let l = sourceRank($0.hit.source)
+            let r = sourceRank($1.hit.source)
+            if l != r { return l < r }
+            return $0.order < $1.order
+        }
+        return scored.map { $0.hit }
+    }
+
     // MARK: - 选优（标题匹配度 + 集数/播放量权重，过滤噪音与短专辑/续集误命中）
 
     static func isNoiseTitle(_ raw: String) -> Bool {

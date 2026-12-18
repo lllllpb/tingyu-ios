@@ -19,6 +19,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var bookmarks: [Bookmark] = []
     @Published private(set) var libraryRoots: [LibraryRoot] = []
     @Published private(set) var books: [Book] = []
+    @Published private(set) var manualMerges: [ManualBookMerge] = []
 
     init(persistence: PersistenceStore, keychain: KeychainHelper) {
         self.persistence = persistence
@@ -38,6 +39,7 @@ final class AppStore: ObservableObject {
         libraryRoots = persistence.load([LibraryRoot].self, from: PersistenceStore.Name.libraryRoots) ?? []
         let hadBooksFile = persistence.exists(PersistenceStore.Name.books)
         books = persistence.load([Book].self, from: PersistenceStore.Name.books) ?? []
+        manualMerges = persistence.load([ManualBookMerge].self, from: PersistenceStore.Name.manualMerges) ?? []
         if !hadBooksFile {
             // 首次引入书库：从已有非 failed 的 meta.json 平滑迁入初始书架
             books = LibraryMigration.booksFromMeta(meta, sources: sources)
@@ -86,11 +88,13 @@ final class AppStore: ObservableObject {
         meta = meta.filter { $0.value.srcId != id }
         libraryRoots.removeAll { $0.sourceId == id }
         books.removeAll { $0.sourceId == id }
+        manualMerges.removeAll { $0.sourceId == id }
         _ = keychain.remove("quark_cookie_\(id)")
         persistSources()
         persistence.save(meta, to: PersistenceStore.Name.meta)
         persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots)
         persistence.save(books, to: PersistenceStore.Name.books)
+        persistManualMerges()
     }
 
     // MARK: - 进度
@@ -220,6 +224,7 @@ final class AppStore: ObservableObject {
 
     private func persistLibraryRoots() { persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots) }
     private func persistBooks() { persistence.save(books, to: PersistenceStore.Name.books) }
+    private func persistManualMerges() { persistence.save(manualMerges, to: PersistenceStore.Name.manualMerges) }
 
     func libraryRoot(id: String) -> LibraryRoot? { libraryRoots.first { $0.id == id } }
     func book(id: String) -> Book? { books.first { $0.id == id } }
@@ -258,13 +263,69 @@ final class AppStore: ObservableObject {
     }
 
     /// 应用一次扫描结果：按 Book.id 增量合并（保留已刮削字段 / coverLocked 严格不动），更新 lastScannedAt。
+    /// 已被手动合并吸收的独立目录（或其旧条目）从扫描结果里过滤，避免重扫后与合并书重复。
     func applyScan(rootId: String, scanned: [Book], scannedAt: Double) {
-        books = LibraryScanner.merge(scanned: scanned, existing: books, rootId: rootId)
+        let mergedIds = Set(manualMerges.map { $0.mergedBookId })
+        var hidden = Set<String>()
+        for m in manualMerges {
+            for p in m.previousBooks { hidden.insert(p.id) }
+            for v in m.volumeDirIds {
+                hidden.insert(Book.makeId(sourceId: m.sourceId, dirId: v))
+                let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(v, sourceId: m.sourceId))
+                hidden.insert(Book.makeId(sourceId: m.sourceId, dirId: normalized))
+            }
+        }
+        let filtered = scanned.filter { !mergedIds.contains($0.id) && !hidden.contains($0.id) }
+        var merged = LibraryScanner.merge(scanned: filtered, existing: books, rootId: rootId)
+        merged.removeAll { hidden.contains($0.id) && !mergedIds.contains($0.id) }
+        books = merged
         if let idx = libraryRoots.firstIndex(where: { $0.id == rootId }) {
             libraryRoots[idx].lastScannedAt = scannedAt
         }
         persistBooks()
         persistLibraryRoots()
+    }
+
+    /// 手动合并成书：移除被吸收的独立书（保留快照），写入合并书与撤销记录。
+    func addManualMerge(book: Book, record: ManualBookMerge) {
+        var hidden = Set(record.previousBooks.map { $0.id })
+        for v in record.volumeDirIds {
+            hidden.insert(Book.makeId(sourceId: record.sourceId, dirId: v))
+            let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(v, sourceId: record.sourceId))
+            hidden.insert(Book.makeId(sourceId: record.sourceId, dirId: normalized))
+        }
+        books.removeAll { hidden.contains($0.id) && $0.id != book.id }
+        if let idx = books.firstIndex(where: { $0.id == book.id }) {
+            books[idx] = book
+        } else {
+            books.append(book)
+        }
+        manualMerges.removeAll { $0.mergedBookId == record.mergedBookId }
+        manualMerges.append(record)
+        persistManualMerges()
+        persistBooks()
+    }
+
+    func manualMerge(bookId: String) -> ManualBookMerge? {
+        manualMerges.first { $0.mergedBookId == bookId || $0.id == bookId }
+    }
+
+    /// 撤销手动合并：移除合并书与记录，恢复合并前的独立书快照。
+    @discardableResult
+    func removeManualMerge(bookId: String) -> ManualBookMerge? {
+        guard let record = manualMerges.first(where: { $0.mergedBookId == bookId || $0.id == bookId }) else { return nil }
+        manualMerges.removeAll { $0.mergedBookId == record.mergedBookId }
+        books.removeAll { $0.id == record.mergedBookId || $0.id == record.id }
+        for prev in record.previousBooks {
+            if let idx = books.firstIndex(where: { $0.id == prev.id }) {
+                books[idx] = prev
+            } else {
+                books.append(prev)
+            }
+        }
+        persistManualMerges()
+        persistBooks()
+        return record
     }
 
     func updateBook(_ book: Book) {
@@ -278,6 +339,8 @@ final class AppStore: ObservableObject {
 
     func removeBook(id: String) {
         books.removeAll { $0.id == id }
+        manualMerges.removeAll { $0.mergedBookId == id || $0.id == id }
+        persistManualMerges()
         persistBooks()
     }
 
@@ -331,7 +394,8 @@ final class AppStore: ObservableObject {
             queue: queue,
             bookmarks: bookmarks,
             libraryRoots: libraryRoots,
-            books: books
+            books: books,
+            manualMerges: manualMerges
         )
     }
 
@@ -351,6 +415,7 @@ final class AppStore: ObservableObject {
             bookmarks = payload.bookmarks
             libraryRoots = payload.libraryRoots ?? []
             books = payload.books ?? []
+            manualMerges = payload.manualMerges ?? []
         } else {
             for s in payload.sources where !sources.contains(where: { $0.id == s.id }) {
                 sources.append(s)
@@ -384,6 +449,9 @@ final class AppStore: ObservableObject {
                     books.append(b)
                 }
             }
+            for m in payload.manualMerges ?? [] where !manualMerges.contains(where: { $0.mergedBookId == m.mergedBookId }) {
+                manualMerges.append(m)
+            }
         }
         pos = PlaybackPolicy.pruneProgress(pos)
         for s in sources where s.type == .quark {
@@ -398,6 +466,7 @@ final class AppStore: ObservableObject {
         persistence.save(bookmarks, to: PersistenceStore.Name.bookmarks)
         persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots)
         persistence.save(books, to: PersistenceStore.Name.books)
+        persistence.save(manualMerges, to: PersistenceStore.Name.manualMerges)
         if let q = queue { persistence.save(q, to: PersistenceStore.Name.queue) }
 
         summary.sources = sources.count

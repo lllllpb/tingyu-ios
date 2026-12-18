@@ -465,6 +465,157 @@ final class LibraryService: ObservableObject {
         return outcome
     }
 
+    // MARK: - 手动刮削（任意关键词 → 候选 → 写入 / 清空字段）
+
+    /// 任意关键词搜索：返回多源候选列表，由 UI 展示（来源/书名/作者/演播/集数/封面）供用户选择。
+    func searchManualCandidates(keyword: String) async -> [AudiobookHit] {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty else { return [] }
+        let scraper = AudiobookScraper()
+        log.append("手动刮削搜索 \(kw)")
+        return await scraper.searchCandidates(keyword: kw)
+    }
+
+    /// 把选中的候选写入书籍字段（标题/作者/演播/简介/分类/标签/完结/封面），并锁定封面避免自动覆盖。
+    func applyManualScrape(bookId: String, candidate: AudiobookHit, lockCover: Bool = true) {
+        guard let current = store.book(id: bookId) else { return }
+        let oldCover = current.coverURL
+        let now = Date().timeIntervalSince1970 * 1000
+        let updated = ManualScrape.apply(candidate: candidate, to: current, now: now, lockCover: lockCover)
+        if !oldCover.isEmpty, oldCover != updated.coverURL {
+            covers.invalidate(coverURL: oldCover)
+        }
+        store.updateBook(updated)
+        syncAlbumMeta(updated, source: store.source(id: updated.sourceId), now: now)
+        if !updated.coverURL.isEmpty {
+            covers.load(coverURL: updated.coverURL)
+        }
+        log.append("手动刮削写入 \(updated.displayTitle) src=\(candidate.source.rawValue) 集=\(candidate.trackCount)")
+    }
+
+    /// 清空当前书的刮削字段（恢复为目录名清洗标题与矢量封面，解除锁定）。
+    func clearManualScrapeFields(bookId: String) {
+        guard let current = store.book(id: bookId) else { return }
+        let oldCover = current.coverURL
+        let now = Date().timeIntervalSince1970 * 1000
+        let updated = ManualScrape.cleared(current, now: now)
+        if !oldCover.isEmpty { covers.invalidate(coverURL: oldCover) }
+        store.updateBook(updated)
+        let metaId = current.dirId.isEmpty ? current.sourceId : current.dirId
+        store.removeAlbumMeta(srcId: current.sourceId, folderId: metaId)
+        log.append("手动刮削清空 \(updated.displayTitle)")
+    }
+
+    // MARK: - 手动文件夹合并（多选目录 → 一本 → 一次刮削 → 可撤销拆分）
+
+    /// 把多选目录按给定顺序合并为一本书并立即刮削一次；返回合并书 id。
+    @discardableResult
+    func mergeFolders(
+        sourceId: String,
+        parentPath: String,
+        title: String,
+        selections: [FolderMergeSelection]
+    ) async -> String? {
+        guard let source = store.source(id: sourceId), selections.count >= 2 else { return nil }
+        if scanning || scraping {
+            log.append("手动合并跳过：正在扫描/刮削")
+            return nil
+        }
+        var volumes: [BookVolume] = []
+        var totalSize: Int64 = 0
+        for sel in selections {
+            let dirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(sel.dirId, sourceId: sourceId))
+            let items = await collectMergeAudio(source: source, dirId: dirId, depth: 2, visited: [])
+            let size = items.reduce(Int64(0)) { $0 + max(0, $1.size) }
+            let dirPath = sel.dirPath.isEmpty
+                ? LibraryScanner.childDirPath(parent: parentPath, childName: sel.name)
+                : sel.dirPath
+            volumes.append(BookVolume(dirId: sel.dirId, dirPath: dirPath, name: sel.name, trackCount: items.count))
+            totalSize += size
+        }
+        guard volumes.contains(where: { $0.trackCount > 0 }) else {
+            log.append("手动合并无音频 \(title)")
+            return nil
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        let folderTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (selections.first?.name ?? "合并书")
+            : title
+        let merged = ManualFolderMerge.makeMergedBook(
+            sourceId: sourceId,
+            parentPath: parentPath,
+            title: folderTitle,
+            volumes: volumes,
+            coverItemId: nil,
+            totalSize: totalSize,
+            now: now
+        )
+        let rawIds = Set(volumes.map { $0.dirId })
+        let normalizedIds = Set(volumes.map { LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId($0.dirId, sourceId: sourceId)) })
+        let previous = store.books.filter { book in
+            guard book.sourceId == sourceId else { return false }
+            if rawIds.contains(book.dirId) { return true }
+            let key = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(book.dirId, sourceId: sourceId))
+            return normalizedIds.contains(key)
+        }
+        let record = ManualBookMerge(
+            id: merged.id,
+            sourceId: sourceId,
+            mergedBookId: merged.id,
+            volumeDirIds: volumes.map { $0.dirId },
+            previousBooks: previous,
+            createdAt: now
+        )
+        store.addManualMerge(book: merged, record: record)
+        log.append("手动合并 \(merged.displayTitle) 卷=\(volumes.count) 集=\(merged.trackCount) 旧书=\(previous.count)")
+        scraping = true
+        scrapeTotal = 1
+        scrapeDone = 0
+        scrapeCurrent = merged.displayTitle
+        await scrapeAndStore(book: merged, coverItem: nil, query: nil, lock: false, allowDirectory: true)
+        scrapeDone = 1
+        scraping = false
+        scrapeCurrent = ""
+        return merged.id
+    }
+
+    /// 撤销手动合并：移除合并书，恢复合并前的独立书；对原本不是独立书的分卷补回单项条目。
+    @discardableResult
+    func splitManualMerge(bookId: String) -> Bool {
+        guard let record = store.manualMerge(bookId: bookId),
+              let merged = store.book(id: bookId) else { return false }
+        let now = Date().timeIntervalSince1970 * 1000
+        let previousIds = Set(record.previousBooks.map { $0.id })
+        let restored = ManualFolderMerge.individualBooks(record: record, mergedBook: merged, now: now)
+            .filter { !previousIds.contains($0.id) && store.book(id: $0.id) == nil }
+        store.removeManualMerge(bookId: bookId)
+        for item in restored {
+            store.updateBook(item)
+        }
+        log.append("手动拆分 \(merged.displayTitle) 卷=\(merged.volumeDirs?.count ?? 0) 恢复=\(record.previousBooks.count + restored.count)")
+        return true
+    }
+
+    private func collectMergeAudio(source: Source, dirId: String, depth: Int, visited: Set<String>) async -> [MediaItem] {
+        let key = dirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty || visited.contains(key) { return [] }
+        guard let result = try? await resolver.listAll(source: source, dirId: dirId) else { return [] }
+        var out = MediaSorter.audioList(result.items)
+        guard depth > 0 else { return out }
+        var next = visited
+        next.insert(key)
+        let subs = MediaSorter.browseSort(result.items.filter {
+            $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
+        })
+        for sub in subs {
+            if Task.isCancelled { break }
+            let subId = LibraryScanner.childDirId(sub)
+            if subId == dirId { continue }
+            out.append(contentsOf: await collectMergeAudio(source: source, dirId: subId, depth: depth - 1, visited: next))
+        }
+        return out
+    }
+
     private func scrapeAndStore(book: Book, coverItem: MediaItem?, query: String?, lock: Bool, allowDirectory: Bool) async {
         guard let source = store.source(id: book.sourceId) else { return }
         let current = store.book(id: book.id) ?? book

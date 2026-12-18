@@ -68,12 +68,8 @@ enum ScrapeTargetPlanner {
             return !n.isEmpty && !LibraryScanner.isJunkDirectory(n) && !LibraryScanner.isAuxiliaryDirectoryName(n)
         }
         if !usable.isEmpty {
-            // 分卷/容器命名，或 ≥2 个分集子目录（纯数字 / 第N集 / ep01 等）→ 折叠为父目录 1 条目标
-            let hasVolumeName = usable.contains { LibraryScanner.isVolumeOrContainerName($0.name) }
-            let allVolumeOrEpisode = usable.allSatisfy {
-                LibraryScanner.isVolumeOrContainerName($0.name) || LibraryScanner.isEpisodePartDirectoryName($0.name)
-            }
-            let volumeSet = !isAtSourceRoot && allVolumeOrEpisode && (hasVolumeName || usable.count >= 2)
+            // 结构归并：所有子目录都能解析为卷/季/分集部件且核心一致 → 折叠为父目录 1 条目标
+            let volumeSet = !isAtSourceRoot && LibraryScanner.isStructuralVolumeGroup(parentName: trimmedName, subfolderNames: usable.map { $0.name })
             if volumeSet {
                 let bookName = LibraryScanner.isVolumeOrContainerName(trimmedName)
                     ? LibraryScanner.effectiveBookName(folderName: trimmedName, dirPath: trimmedPath)
@@ -172,39 +168,9 @@ final class LibraryScanner {
         parent.isEmpty ? childName : parent + "/" + childName
     }
 
-    /// 分卷目录命名判定（纯逻辑）：区间分卷（含父书名前缀/尾缀/单位）、第 N 卷/部/册/集/回/章/季/篇/辑、
-    /// 卷 N、上中下/前/后/续/终/番外/花絮/彩蛋/全集、CD/Disc/Part/Vol/Season/S01。
+    /// 分卷目录命名判定（纯逻辑，统一走结构化解名）。
     static func isVolumeDirectoryName(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let compact = trimmed.lowercased().replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
-        let literals: Set<String> = [
-            "上", "中", "下", "前", "后", "续", "终", "番外", "花絮", "彩蛋", "全集",
-            "上卷", "中卷", "下卷", "上册", "中册", "下册", "上中下", "上中下册"
-        ]
-        if literals.contains(compact) { return true }
-        let patterns: [String] = [
-            "(?:^|.*?[^0-9])第?(?:[0-9]{1,5}|[一二三四五六七八九十百零]{1,6})[-~～—–_－至](?:[0-9]{1,5}|[一二三四五六七八九十百零]{1,6}|大结局|结局|尾声|终章)(?:集|回|章|卷|部|册|篇|话)?[｜丨|)）\\]】]*(?:[(（\\[【]?(?:完|完结|全|全集|终|完整版?|全本|完本|end|finish|finished|full|complete|over|final)[)）\\]】]?)?[｜丨|)）\\]】]*$",
-            "^第[0-9一二三四五六七八九十百零]{1,6}[-~～—–_－至][0-9一二三四五六七八九十百零]{1,6}季$",
-            "^第[0-9一二三四五六七八九十百零]{1,6}[卷部册集回章季篇辑](?:[-—–_:：·.、｜丨|]?[一-龥A-Za-z0-9].*)?$",
-            "^[0-9]{1,3}[.、_\\-]*第?[0-9一二三四五六七八九十百零]{1,6}[卷部册集回章季篇辑]$",
-            "^[0-9]{1,3}[.、_\\-]*[《「【(（].+[》」】)）]$",
-            "^[0-9]{1,3}[.、_\\-]*[一-龥]{2,}.*$",
-            "^.*(?:上|中|下)(?:部|卷|册|篇|集)(?:[）)\\]】]|[-—–_].*)?$",
-            "^[①-⑳㈠-㈩⑴-⒇⒈-⒛].*$",
-            "^《.+》.*(?:合集|全集|系列).*$",
-            "^[一-龥A-Za-z].*[0-9]{1,2}之[一-龥].*$",
-            "^(?:花絮|小剧场|花絮小剧场|幕后花絮|番外|番外篇|彩蛋|特别篇|特辑)(?:[-—–_:：·.、｜丨|].*)?$",
-            "^第?[0-9一二三四五六七八九十百零]+[卷部册集回章季篇辑]$",
-            "^[卷部册季篇辑][0-9一二三四五六七八九十百零]+$",
-            "^(?:cd|disc|disk|part|vol|volume|chapter|ch|season)[._-]?[0-9]{1,3}(?:集|回|卷)?$",
-            "^s[0-9]{2,3}$",
-            "^(?:上|中|下|前|后|续|终|番外|花絮|彩蛋|全集)(?:册|卷|部|篇)?$"
-        ]
-        for pattern in patterns where compact.range(of: pattern, options: .regularExpression) != nil {
-            return true
-        }
-        return false
+        DirectoryNameParser.parse(raw).isVolumeLike
     }
 
     /// 分卷或常见音频容器子目录名。
@@ -212,20 +178,64 @@ final class LibraryScanner {
         isVolumeDirectoryName(raw) || isContainerDirectoryName(raw)
     }
 
-    /// 分集子目录命名判定（纯逻辑，不改 `isVolumeDirectoryName` 既有语义）：
-    /// 纯数字 `001` / `12`、`第N集/回/章/话/节/段/部分`、`ep01` / `episode 2` 等。
-    /// 仅在分卷归并 / 刮削规划时作为「分集部分」补充判断，且同一父目录下需 ≥2 个才归并，
-    /// 避免单个分集目录或单个书名目录被误并入父级分类。
+    /// 分集子目录命名判定（纯逻辑：纯数字 / 第N集回章话节段部分 / ep）。
     static func isEpisodePartDirectoryName(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let compact = trimmed.lowercased().replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
-        let patterns: [String] = [
-            "^[0-9]{1,4}$",
-            "^第[0-9一二三四五六七八九十百零]{1,6}(?:集|回|章|话|节|段|部分)$",
-            "^(?:ep|episode)[._-]?[0-9]{1,4}$"
-        ]
-        return patterns.contains { compact.range(of: $0, options: .regularExpression) != nil }
+        DirectoryNameParser.parse(raw).isEpisodePart
+    }
+
+    /// 结构归并判定（只看解析字段，不看名字白名单）：全部子目录能解析为卷/季/分集/容器部件，
+    /// 书名核心归一后与父目录一致；仅单个纯分集目录不归并。
+    static func isStructuralVolumeGroup(parentName: String, subfolderNames: [String]) -> Bool {
+        let names = subfolderNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !isJunkDirectory($0) && !isAuxiliaryDirectoryName($0) }
+        guard !names.isEmpty else { return false }
+        let parentParsed = DirectoryNameParser.parse(parentName)
+        let parentCore = normalizedMergeCore(parentParsed.bookCore.isEmpty ? ScrapeNaming.cleanBookTitle(parentName) : parentParsed.bookCore)
+        var parts: [DirectoryNameInfo] = []
+        for name in names {
+            let info = DirectoryNameParser.parse(name)
+            guard info.isVolumePartForMerge || isContainerDirectoryName(name) else { return false }
+            if !info.bookCore.isEmpty {
+                let key = normalizedMergeCore(info.bookCore)
+                guard !key.isEmpty, key == parentCore else { return false }
+            }
+            parts.append(info)
+        }
+        if parts.count == 1 {
+            let only = parts[0]
+            if only.isEpisodePart && only.volumeOrdinal == nil && only.episodeRange == nil && !only.isContainer {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 结构归并核心归一：小写、去标点空白与「之」。
+    static func normalizedMergeCore(_ core: String) -> String {
+        let drop = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-—–_:：·.、｜丨|，,。；;【】[]（）()《》〈〉!?！？"))
+        var out = ""
+        for ch in core.lowercased() {
+            if ch == "之" { continue }
+            if let scalar = ch.unicodeScalars.first, drop.contains(scalar) { continue }
+            out.append(ch)
+        }
+        return out
+    }
+
+    /// 音频格式剖面：数量最多的音频扩展名；并列视为 mixed。
+    static func dominantAudioFormat(_ items: [MediaItem]) -> String {
+        var counts: [String: Int] = [:]
+        for item in items {
+            let raw = item.ext.isEmpty ? (item.name as NSString).pathExtension : item.ext
+            let ext = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !ext.isEmpty else { continue }
+            counts[ext, default: 0] += 1
+        }
+        guard !counts.isEmpty else { return "" }
+        let maxCount = counts.values.max() ?? 0
+        let tops = counts.filter { $0.value == maxCount }.keys.sorted()
+        return tops.count == 1 ? tops[0] : "mixed:" + tops.joined(separator: ",")
     }
 
     /// 命中分卷/容器目录名时，沿 `dirPath` 向上取最近的非分卷父目录名；否则原样返回。
@@ -436,8 +446,9 @@ private final class ScanState {
         }
     }
 
-    /// 分卷归并：≥1 个含音频子目录且所有含音频子目录均为分卷/容器名；
-    /// 自动跳过同级无音频的封面/文本/资料等杂项子目录；父目录直属音频可一并计入。
+    /// 结构归并（替代按名字白名单）：仅当所有含音频子目录都能解析为卷/季/分集/容器部件、
+    /// 归一后书名核心与父目录一致、且各卷主音频格式同构时，合并为 1 本书；任一含音频子目录不满足即不归并。
+    /// 无音频子目录（封面/文本/资料等）跳过，不参与判定；父目录直属音频可一并计入。
     private func mergeVolumeBook(
         dirId: String,
         displayPath: String,
@@ -446,41 +457,46 @@ private final class ScanState {
         subdirs: [MediaItem],
         directAudio: [MediaItem]
     ) async -> Bool {
-        // 书库根 / 分类目录根绝不归并
         guard !LibraryScanner.isRootDirId(dirId, sourceId: source.id) else { return false }
         guard !subdirs.isEmpty else { return false }
-        let volumeNamed = subdirs.filter { LibraryScanner.isVolumeOrContainerName($0.name) }
-        let episodeNamed = subdirs.filter {
-            !LibraryScanner.isVolumeOrContainerName($0.name) && LibraryScanner.isEpisodePartDirectoryName($0.name)
-        }
-        // 分集目录（纯数字 / 第N集 / ep01）：仅当同层 ≥2 个、或已有分卷/容器命名目录时才一并归并
-        let named = (volumeNamed.isEmpty && episodeNamed.count < 2) ? volumeNamed : volumeNamed + episodeNamed
-        let namedKeys = Set(named.map { $0.id })
-        let others = subdirs.filter { !namedKeys.contains($0.id) }
-        for sub in others {
+        let parentParsed = DirectoryNameParser.parse(name)
+        let parentCore = LibraryScanner.normalizedMergeCore(
+            parentParsed.bookCore.isEmpty ? ScrapeNaming.cleanBookTitle(name) : parentParsed.bookCore
+        )
+        var probes: [(probe: (volume: BookVolume, trackCount: Int, totalSize: Int64, items: [MediaItem]), info: DirectoryNameInfo, dominant: String)] = []
+        for sub in subdirs {
             if Task.isCancelled { return false }
+            if LibraryScanner.isAuxiliaryDirectoryName(sub.name) { continue }
             let childId = LibraryScanner.childDirId(sub)
-            // 根目录 / 自环不探测，避免分类根或异常目录树递归回绕
             if LibraryScanner.isRootDirId(childId, sourceId: source.id) || childId == dirId { continue }
             let childPath = LibraryScanner.childDirPath(parent: displayPath, childName: sub.name)
-            if await probeVolume(dirId: childId, dirPath: childPath, name: sub.name) != nil {
+            guard let probe = await probeVolume(dirId: childId, dirPath: childPath, name: sub.name) else { continue }
+            let info = DirectoryNameParser.parse(sub.name)
+            guard info.isVolumePartForMerge || LibraryScanner.isContainerDirectoryName(sub.name) else { return false }
+            if !info.bookCore.isEmpty {
+                let key = LibraryScanner.normalizedMergeCore(info.bookCore)
+                guard !key.isEmpty, key == parentCore else { return false }
+            }
+            probes.append((probe, info, LibraryScanner.dominantAudioFormat(probe.items)))
+        }
+        guard !probes.isEmpty else { return false }
+        if probes.count == 1 {
+            let only = probes[0].info
+            if only.isEpisodePart && only.volumeOrdinal == nil && only.episodeRange == nil && !only.isContainer {
                 return false
             }
         }
-        guard !named.isEmpty else { return false }
+        let formats = Set(probes.map { $0.dominant }.filter { !$0.isEmpty })
+        if formats.count > 1 { return false }
         var volumes: [BookVolume] = []
         var mergedItems = MediaSorter.audioList(directAudio)
         var totalTracks = directAudio.count
         var totalSize = directAudio.reduce(Int64(0)) { $0 + max(0, $1.size) }
-        for sub in named {
-            if Task.isCancelled { return false }
-            let childId = LibraryScanner.childDirId(sub)
-            let childPath = LibraryScanner.childDirPath(parent: displayPath, childName: sub.name)
-            guard let probe = await probeVolume(dirId: childId, dirPath: childPath, name: sub.name) else { continue }
-            volumes.append(probe.volume)
-            mergedItems.append(contentsOf: probe.items)
-            totalTracks += probe.trackCount
-            totalSize += probe.totalSize
+        for p in probes {
+            volumes.append(p.probe.volume)
+            mergedItems.append(contentsOf: p.probe.items)
+            totalTracks += p.probe.trackCount
+            totalSize += p.probe.totalSize
         }
         guard !volumes.isEmpty, totalTracks > 0 else { return false }
         let bookName = LibraryScanner.isVolumeOrContainerName(name)

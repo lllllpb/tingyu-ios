@@ -27,6 +27,9 @@ struct BrowseView: View {
     @State private var scrapeTargets: [ScrapeTarget] = []
     @State private var initialized = false
     @State private var introExpanded = false
+    @State private var selecting = false
+    @State private var selectedDirIds: [String] = []
+    @State private var showFolderMerge = false
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -46,11 +49,29 @@ struct BrowseView: View {
                 .onAppear { bootstrapIfNeeded() }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if selecting && !selectedDirIds.isEmpty {
+                mergeBar(p)
+            }
+        }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showScrape) {
             BatchScrapeSheet(sourceId: seed.srcId, sourceName: store.source(id: seed.srcId)?.name ?? "", targets: scrapeTargets)
                 .environmentObject(env)
                 .environmentObject(store)
+        }
+        .sheet(isPresented: $showFolderMerge, onDismiss: {
+            selectedDirIds.removeAll()
+            selecting = false
+        }) {
+            FolderMergeSheet(
+                sourceId: seed.srcId,
+                parentPath: currentCrumb.path,
+                parentName: effectiveCurrentBookName,
+                selections: orderedMergeSelections
+            )
+            .environmentObject(env)
+            .environmentObject(store)
         }
     }
 
@@ -112,6 +133,9 @@ struct BrowseView: View {
             .frame(maxWidth: .infinity)
             .multilineTextAlignment(.center)
             libraryMenu(p)
+            iconButton(selecting ? "checkmark.circle.fill" : "checkmark.circle", p, selecting ? "完成多选" : "多选目录") {
+                toggleSelectMode()
+            }
             iconButton("sparkles", p, "批量刮削") { openScrape() }
             iconButton("play.fill", p, "播放全部") { playAll() }
         }
@@ -189,20 +213,31 @@ struct BrowseView: View {
         let audioCount = visible.filter { !$0.dir }.count
         let dirCount = visible.filter { $0.dir }.count
         return HStack {
-            Text("\(audioCount) 集 · \(dirCount) 个文件夹")
-                .font(.system(size: 12))
-                .foregroundStyle(p.text2)
-            Spacer()
-            Button {
-                locateCurrent(visible: visible, proxy: proxy)
-            } label: {
-                Label("定位当前", systemImage: "location")
+            if selecting {
+                Text("多选目录 · 已选 \(selectedDirIds.count) 个")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(p.accent)
+                Spacer()
+                Button("完成") { toggleSelectMode() }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.text2)
+                    .buttonStyle(.plain)
+            } else {
+                Text("\(audioCount) 集 · \(dirCount) 个文件夹")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.text2)
+                Spacer()
+                Button {
+                    locateCurrent(visible: visible, proxy: proxy)
+                } label: {
+                    Label("定位当前", systemImage: "location")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(currentQueueItem == nil)
+                .opacity(currentQueueItem == nil ? 0.4 : 1)
             }
-            .buttonStyle(.plain)
-            .disabled(currentQueueItem == nil)
-            .opacity(currentQueueItem == nil ? 0.4 : 1)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
@@ -264,6 +299,9 @@ struct BrowseView: View {
     @ViewBuilder
     private func row(_ item: MediaItem, p: ThemePalette) -> some View {
         if item.dir {
+            if selecting {
+                selectableDirRow(item, p)
+            } else {
             HStack(spacing: 4) {
                 Button {
                     enter(item)
@@ -318,6 +356,7 @@ struct BrowseView: View {
                 } label: {
                     Label("加入书架", systemImage: "books.vertical")
                 }
+            }
             }
         } else {
             let playing = isCurrent(item)
@@ -670,6 +709,90 @@ struct BrowseView: View {
         .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
         .padding(.horizontal, 14)
         .padding(.bottom, 4)
+    }
+
+    private func selectableDirRow(_ item: MediaItem, _ p: ThemePalette) -> some View {
+        let selected = selectedDirIds.contains(dirId(for: item))
+        return Button {
+            toggleDirSelection(item)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(selected ? p.accent : p.line2)
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(p.accent)
+                    .frame(width: 32, height: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(p.text)
+                        .lineLimit(1)
+                    Text(selected ? "已选入合并" : "点选目录加入合并")
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.text3)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toggleSelectMode() {
+        selecting.toggle()
+        if !selecting { selectedDirIds.removeAll() }
+    }
+
+    private func toggleDirSelection(_ item: MediaItem) {
+        let id = dirId(for: item)
+        if let idx = selectedDirIds.firstIndex(of: id) {
+            selectedDirIds.remove(at: idx)
+        } else {
+            selectedDirIds.append(id)
+        }
+    }
+
+    private var orderedMergeSelections: [FolderMergeSelection] {
+        let dirs = MediaSorter.browseSort(items.filter { $0.dir })
+        return selectedDirIds.compactMap { id in
+            guard let item = dirs.first(where: { dirId(for: $0) == id }) else { return nil }
+            let path = item.path.isEmpty
+                ? LibraryScanner.childDirPath(parent: currentCrumb.path, childName: item.name)
+                : item.path
+            return FolderMergeSelection(dirId: id, dirPath: path, name: item.name)
+        }
+    }
+
+    private func mergeBar(_ p: ThemePalette) -> some View {
+        HStack {
+            Text("已选 \(selectedDirIds.count) 个目录")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(p.text2)
+            Spacer()
+            Button {
+                showFolderMerge = true
+            } label: {
+                Label("合并为书", systemImage: "rectangle.stack.badge.plus")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.onAccent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(p.accent))
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedDirIds.count < 2)
+            .opacity(selectedDirIds.count < 2 ? 0.5 : 1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
     }
 
     private func openScrape() {

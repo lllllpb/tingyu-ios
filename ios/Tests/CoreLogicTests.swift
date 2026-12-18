@@ -1732,14 +1732,15 @@ final class CoreLogicTests: XCTestCase {
             "d-1": [
                 MediaItem(id: "f1", name: "001.mp3", dir: false, size: 100, ext: "mp3"),
                 MediaItem(id: "f2", name: "002.flv", dir: false, size: 200, ext: "flv"),
+                MediaItem(id: "f4", name: "004.mp3", dir: false, size: 100, ext: "mp3"),
                 MediaItem(id: "d-1a", name: "mp3", dir: true)
             ],
             "d-1a": [MediaItem(id: "f3", name: "003.wma", dir: false, size: 300, ext: "wma")],
             "d-2": [
                 MediaItem(id: "g1", name: "401.mp3", dir: false, size: 200, ext: "mp3"),
-                MediaItem(id: "g2", name: "402.wma", dir: false, size: 200, ext: "wma")
+                MediaItem(id: "g2", name: "402.mp3", dir: false, size: 200, ext: "mp3")
             ],
-            "d-3": [MediaItem(id: "h1", name: "801.flv", dir: false, size: 300, ext: "flv")],
+            "d-3": [MediaItem(id: "h1", name: "801.mp3", dir: false, size: 300, ext: "mp3")],
             "d-cover": [MediaItem(id: "img2", name: "poster.png", dir: false, ext: "png")],
             "d-text": [MediaItem(id: "t1", name: "readme.txt", dir: false, ext: "txt")]
         ]
@@ -1754,9 +1755,9 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(book.title, "我的26岁女房客")
         XCTAssertEqual(book.dirId, "d-nv")
         XCTAssertEqual(book.volumeDirs?.map { $0.name }, ["1-400", "401-800", "801-1200(完)"])
-        XCTAssertEqual(book.volumeDirs?.map { $0.trackCount }, [3, 2, 1])
-        XCTAssertEqual(book.trackCount, 6)
-        XCTAssertEqual(book.totalSize, 1300)
+        XCTAssertEqual(book.volumeDirs?.map { $0.trackCount }, [4, 2, 1])
+        XCTAssertEqual(book.trackCount, 7)
+        XCTAssertEqual(book.totalSize, 1400)
         XCTAssertEqual(book.coverItemId, "img")
     }
 
@@ -2371,7 +2372,7 @@ final class CoreLogicTests: XCTestCase {
             ],
             "d-e1": [MediaItem(id: "a1", name: "001.flv", dir: false, size: 100, ext: "flv")],
             "d-e2": [MediaItem(id: "a2", name: "002.flv", dir: false, size: 100, ext: "flv")],
-            "d-e3": [MediaItem(id: "a3", name: "003.mp3", dir: false, size: 100, ext: "mp3")]
+            "d-e3": [MediaItem(id: "a3", name: "003.flv", dir: false, size: 100, ext: "flv")]
         ]
         let source = Source(id: "s1", type: .webdav, name: "源")
         let merged = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
@@ -2744,5 +2745,327 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(Source.normalizeCookie("a=1; b=2;"), "a=1; b=2")
         let multiLine = "Co" + "okie: " + "k1=v1" + "\nsecond line"
         XCTAssertEqual(Source.normalizeCookie(multiLine), "k1=v1")
+    }
+
+    // MARK: - 阶段 F 反馈：结构化解名 / 结构归并 / 手动刮削 / 手动合并
+
+    private func reportCoverage(_ line: String) {
+        if ProcessInfo.processInfo.environment["TS_COVERAGE_VERBOSE"] == "1" {
+            FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
+        }
+    }
+
+    func testDirectoryNameParserSixFields() {
+        let p1 = DirectoryNameParser.parse("猎罪者（付费版）丨紫襟")
+        XCTAssertEqual(p1.bookCore, "猎罪者")
+        XCTAssertEqual(p1.credit, "紫襟")
+        XCTAssertNil(p1.volumeOrdinal)
+        XCTAssertTrue(p1.noise.contains("付费版"))
+        XCTAssertTrue(p1.isClean)
+
+        let p2 = DirectoryNameParser.parse("猎罪者丨401-835丨完")
+        XCTAssertEqual(p2.bookCore, "猎罪者")
+        XCTAssertEqual(p2.episodeRange, EpisodeSpan(start: 401, end: 835))
+        XCTAssertTrue(p2.finished)
+        XCTAssertTrue(p2.isVolumeLike)
+
+        let p3 = DirectoryNameParser.parse("1201~1509end")
+        XCTAssertEqual(p3.episodeRange, EpisodeSpan(start: 1201, end: 1509))
+        XCTAssertTrue(p3.finished)
+        XCTAssertEqual(p3.bookCore, "")
+
+        let p4 = DirectoryNameParser.parse("第4季-书简湖问心局")
+        XCTAssertEqual(p4.volumeOrdinal, "第4季")
+        XCTAssertEqual(p4.volumeIndex, 4)
+        XCTAssertEqual(p4.sectionTitle, "书简湖问心局")
+        XCTAssertEqual(p4.bookCore, "")
+
+        let p5 = DirectoryNameParser.parse("①鬼吹灯之精绝古城")
+        XCTAssertEqual(p5.volumeOrdinal, "①")
+        XCTAssertEqual(p5.volumeIndex, 1)
+        XCTAssertEqual(p5.sectionTitle, "鬼吹灯之精绝古城")
+        XCTAssertEqual(p5.bookCore, "")
+
+        let p6 = DirectoryNameParser.parse("《我的26岁女房客》著：超级大坦克科比 播：头陀渊 1013集完")
+        XCTAssertEqual(p6.bookCore, "我的26岁女房客")
+        XCTAssertTrue(p6.finished)
+        XCTAssertTrue(p6.credit.contains("超级大坦克科比"))
+        XCTAssertTrue(p6.credit.contains("头陀渊"))
+
+        let p7 = DirectoryNameParser.parse("盗墓笔记 青雪版 8部全+沙海+藏海花+特别篇 128k+320k高清珍藏版+WMA格式+在线听")
+        XCTAssertEqual(p7.bookCore, "盗墓笔记")
+        XCTAssertTrue(p7.aliases.contains("沙海"))
+        XCTAssertTrue(p7.aliases.contains("藏海花"))
+        XCTAssertTrue(p7.noise.contains("青雪版"))
+        XCTAssertFalse(p7.isVolumeLike)
+
+        let p8 = DirectoryNameParser.parse("《鬼吹灯1》系列合集（旁白：有声的紫襟）天下霸唱著，领衔多人有声剧")
+        XCTAssertEqual(p8.bookCore, "鬼吹灯")
+        XCTAssertEqual(p8.volumeOrdinal, "1")
+        XCTAssertTrue(p8.isCollectionPart)
+        XCTAssertTrue(p8.isVolumeLike)
+
+        let p9 = DirectoryNameParser.parse("探龙 _ 奇门遁甲，玄术江湖（001-350）")
+        XCTAssertEqual(p9.bookCore, "探龙")
+        XCTAssertEqual(p9.episodeRange, EpisodeSpan(start: 1, end: 350))
+        XCTAssertTrue(p9.isVolumeLike)
+
+        let p10 = DirectoryNameParser.parse("暑假特辑。魔法斗科学【01-07】")
+        XCTAssertEqual(p10.volumeOrdinal, "暑假特辑")
+        XCTAssertEqual(p10.episodeRange, EpisodeSpan(start: 1, end: 7))
+        XCTAssertEqual(p10.sectionTitle, "魔法斗科学")
+        XCTAssertTrue(p10.isVolumeLike)
+
+        for name in ["剑来有声书1-7季", "320k高清合集", "圣斗士星矢 (1986)", "1984", "1"] {
+            let info = DirectoryNameParser.parse(name)
+            XCTAssertFalse(info.isVolumeLike, name)
+        }
+        XCTAssertEqual(DirectoryNameParser.parse("剑来有声书1-7季").bookCore, "剑来")
+        XCTAssertFalse(DirectoryNameParser.parse("剑来有声书1-7季").finished)
+        XCTAssertTrue(DirectoryNameParser.parse("剑来有声书1-7季").isClean)
+        XCTAssertTrue(DirectoryNameParser.parse("第1话").isEpisodePart)
+        XCTAssertFalse(LibraryScanner.isVolumeDirectoryName("第1话"))
+        XCTAssertTrue(LibraryScanner.isEpisodePartDirectoryName("第1话"))
+        // 集区间空端（结局/尾声）
+        let openEnded = DirectoryNameParser.parse("莽荒纪｜801-结局｜")
+        XCTAssertEqual(openEnded.bookCore, "莽荒纪")
+        XCTAssertEqual(openEnded.episodeRange, EpisodeSpan(start: 801, end: nil))
+        XCTAssertTrue(openEnded.isVolumeLike)
+    }
+
+    func testCorpus137StructuredCoverage() {
+        let names = FolderCorpus137.allNames
+        XCTAssertEqual(names.count, FolderCorpus137.totalNameCount)
+        var unclean: [String] = []
+        var coreMismatch: [(String, String, String)] = []
+        for name in FolderCorpus137.books.map({ $0.name }) {
+            let info = DirectoryNameParser.parse(name)
+            let cleaned = ScrapeNaming.cleanBookTitle(name)
+            if info.bookCore != cleaned { coreMismatch.append((name, info.bookCore, cleaned)) }
+        }
+        for name in names {
+            let info = DirectoryNameParser.parse(name)
+            if !info.isClean { unclean.append(name) }
+        }
+        let cleanCount = names.count - unclean.count
+        let rate = Double(cleanCount) / Double(names.count)
+        XCTAssertGreaterThanOrEqual(rate, 0.95, "剥净率不足 95%：unclean=\(unclean)")
+        XCTAssertTrue(unclean.isEmpty, "未剥净样本需人工标记：\(unclean)")
+        XCTAssertTrue(coreMismatch.isEmpty, "父目录核心不一致：\(coreMismatch)")
+        reportCoverage("PARSER names=\(names.count) clean=\(cleanCount) rate=\(String(format: "%.2f", rate * 100))% unclean=\(unclean.count)")
+    }
+
+    func testCorpus137StructuralMergeMetrics() async {
+        var tree: [String: [MediaItem]] = [:]
+        var rootItems: [MediaItem] = []
+        var parentDirIds: [String: String] = [:]
+        for (bi, book) in FolderCorpus137.books.enumerated() {
+            let pid = "p\(bi)"
+            parentDirIds[book.name] = pid
+            rootItems.append(MediaItem(id: pid, name: book.name, dir: true))
+            var parentChildren: [MediaItem] = []
+            if !book.directAudioFormat.isEmpty {
+                parentChildren.append(MediaItem(id: "\(pid)-direct1", name: "001.\(book.directAudioFormat)", dir: false, size: 100, ext: book.directAudioFormat))
+                parentChildren.append(MediaItem(id: "\(pid)-direct2", name: "002.\(book.directAudioFormat)", dir: false, size: 100, ext: book.directAudioFormat))
+            }
+            for (si, sub) in book.subs.enumerated() {
+                let sid = "p\(bi)s\(si)"
+                parentChildren.append(MediaItem(id: sid, name: sub.name, dir: true))
+                var subChildren: [MediaItem] = []
+                if sub.hasNonAudioFile {
+                    subChildren.append(MediaItem(id: "\(sid)-txt", name: "说明.txt", dir: false, size: 10, ext: "txt"))
+                }
+                if !sub.audioFormat.isEmpty {
+                    if sub.nestedAudio {
+                        let nid = "\(sid)-nested"
+                        subChildren.append(MediaItem(id: nid, name: "S01", dir: true))
+                        tree[nid] = [
+                            MediaItem(id: "\(sid)-a1", name: "001.\(sub.audioFormat)", dir: false, size: 100, ext: sub.audioFormat),
+                            MediaItem(id: "\(sid)-a2", name: "002.\(sub.audioFormat)", dir: false, size: 100, ext: sub.audioFormat)
+                        ]
+                    } else {
+                        subChildren.append(MediaItem(id: "\(sid)-a1", name: "001.\(sub.audioFormat)", dir: false, size: 100, ext: sub.audioFormat))
+                        subChildren.append(MediaItem(id: "\(sid)-a2", name: "002.\(sub.audioFormat)", dir: false, size: 100, ext: sub.audioFormat))
+                    }
+                }
+                tree[sid] = subChildren
+            }
+            tree[pid] = parentChildren
+        }
+        tree[""] = rootItems
+        let source = Source(id: "s137", type: .webdav, name: "137")
+        let root = LibraryRoot(id: "r137", sourceId: "s137", dirId: "", dirPath: "音书/有声", displayName: "有声")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(root: root, source: source)
+
+        var mergedParents = Set<String>()
+        var negativeMerged = Set<String>()
+        let parentIds = Set(parentDirIds.values)
+        for book in result.books {
+            guard let volumes = book.volumeDirs, !volumes.isEmpty else { continue }
+            if parentIds.contains(book.dirId) {
+                mergedParents.insert(book.dirId)
+            }
+            if FolderCorpus137.negativeNames.contains(book.folderName) {
+                negativeMerged.insert(book.folderName)
+            }
+        }
+        let mergedCount = mergedParents.count
+        let falseMerges = negativeMerged.count
+        XCTAssertEqual(falseMerges, 0, "误并负样本：\(negativeMerged)")
+        XCTAssertEqual(mergedCount, 40, "结构归并父书数量偏离统计基线")
+        for name in ["鬼吹灯有声读物", "探龙丨紫襟演播", "封神演义丨凯叔", "斗罗大陆4终极斗罗", "《我的26岁女房客》著：超级大坦克科比 播：头陀渊 1013集完"] {
+            if let pid = parentDirIds[name] {
+                XCTAssertTrue(mergedParents.contains(pid), "应归并：\(name)")
+            }
+        }
+        for name in FolderCorpus137.negativeNames {
+            if let pid = parentDirIds[name] {
+                XCTAssertFalse(mergedParents.contains(pid), "不应归并：\(name)")
+            }
+        }
+        XCTAssertTrue(result.books.allSatisfy { $0.volumeDirs == nil || ($0.volumeDirs?.isEmpty == false) })
+        XCTAssertGreaterThan(result.books.count, mergedCount)
+        // 分类层（root 下 58 个并列书目录）绝不误并
+        XCTAssertNil(result.books.first { $0.dirId == "s137" && $0.volumeDirs != nil })
+        reportCoverage("MERGE parents=\(FolderCorpus137.books.count) subdirs=\(FolderCorpus137.totalNameCount - FolderCorpus137.books.count) mergedParents=\(mergedCount) falseMerges=\(falseMerges) totalBooks=\(result.books.count)")
+    }
+
+    func testMixedAudioFormatsDoNotMerge() async {
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-book", name: "混格式书", dir: true)],
+            "d-book": [
+                MediaItem(id: "d-1", name: "1-400", dir: true),
+                MediaItem(id: "d-2", name: "401-800", dir: true)
+            ],
+            "d-1": [MediaItem(id: "a1", name: "001.mp3", dir: false, ext: "mp3")],
+            "d-2": [MediaItem(id: "a2", name: "001.wma", dir: false, ext: "wma")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(result.books.count, 2)
+        XCTAssertTrue(result.books.allSatisfy { $0.volumeDirs == nil })
+    }
+
+    func testStructuralMergeRequiresVolumePartsAndMatchingCore() async {
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-cat", name: "有声", dir: true)],
+            "d-cat": [
+                MediaItem(id: "d-a", name: "书A｜1-400", dir: true),
+                MediaItem(id: "d-b", name: "书B｜401-800", dir: true)
+            ],
+            "d-a": [MediaItem(id: "a1", name: "001.mp3", dir: false, ext: "mp3")],
+            "d-b": [MediaItem(id: "b1", name: "001.mp3", dir: false, ext: "mp3")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(result.books.count, 2)
+        XCTAssertTrue(result.books.allSatisfy { $0.volumeDirs == nil })
+
+        // 子目录含音频且不能解析为卷部件 → 不归并
+        let mixedTree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-book", name: "某书", dir: true)],
+            "d-book": [
+                MediaItem(id: "d-1", name: "1-400", dir: true),
+                MediaItem(id: "d-extra", name: "附加内容", dir: true)
+            ],
+            "d-1": [MediaItem(id: "a1", name: "001.mp3", dir: false, ext: "mp3")],
+            "d-extra": [MediaItem(id: "b1", name: "特别节目.mp3", dir: false, ext: "mp3")]
+        ]
+        let mixed = await LibraryScanner(listing: FakeListing(tree: mixedTree)).scan(
+            root: LibraryRoot(id: "r2", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(mixed.books.count, 2)
+        XCTAssertTrue(mixed.books.allSatisfy { $0.volumeDirs == nil })
+    }
+
+    func testManualScrapeApplyAndClearFields() {
+        let baseBook = Book(sourceId: "s1", dirId: "d1", folderName: "测试书 第2季", title: "", coverSource: .vector)
+        let candidate = AudiobookHit(
+            source: .ximalaya, title: "我的26岁女房客", author: "作者甲", narrator: "演播乙",
+            desc: "简介", category: "都市", coverURL: "https://img/x.jpg", trackCount: 1200, playCount: 99,
+            finished: true, score: 9, query: "测试", tags: ["都市", "言情"], albumId: "a1"
+        )
+        let applied = ManualScrape.apply(candidate: candidate, to: baseBook, now: 1234, lockCover: true)
+        XCTAssertEqual(applied.title, "我的26岁女房客")
+        XCTAssertEqual(applied.author, "作者甲")
+        XCTAssertEqual(applied.narrator, "演播乙")
+        XCTAssertEqual(applied.desc, "简介")
+        XCTAssertEqual(applied.category, "都市")
+        XCTAssertEqual(applied.tags, ["都市", "言情"])
+        XCTAssertEqual(applied.isFinished, true)
+        XCTAssertEqual(applied.metaSource, "ximalaya")
+        XCTAssertEqual(applied.coverURL, "https://img/x.jpg")
+        XCTAssertEqual(applied.coverSource, .ximalaya)
+        XCTAssertEqual(applied.coverLocked, true)
+        XCTAssertEqual(applied.scrapedAt, 1234)
+
+        let cleared = ManualScrape.cleared(applied, now: 2345)
+        XCTAssertEqual(cleared.title, "测试书")
+        XCTAssertEqual(cleared.author, "")
+        XCTAssertEqual(cleared.narrator, "")
+        XCTAssertEqual(cleared.desc, "")
+        XCTAssertNil(cleared.category)
+        XCTAssertNil(cleared.metaSource)
+        XCTAssertNil(cleared.tags)
+        XCTAssertNil(cleared.isFinished)
+        XCTAssertEqual(cleared.coverURL, "")
+        XCTAssertEqual(cleared.coverSource, .vector)
+        XCTAssertEqual(cleared.coverLocked, false)
+        XCTAssertEqual(cleared.scrapedAt, 0)
+    }
+
+    func testManualCandidateRankingKeepsArbitraryKeywordAndDedupes() {
+        let hits = [
+            AudiobookHit(source: .qingting, title: "无关书名", author: "甲", trackCount: 10),
+            AudiobookHit(source: .ximalaya, title: "诡秘之主", author: "爱潜水的乌贼", narrator: "紫襟", coverURL: "https://x/c.jpg", trackCount: 2059, playCount: 1000000),
+            AudiobookHit(source: .ximalaya, title: "诡秘之主", author: "爱潜水的乌贼", narrator: "紫襟", coverURL: "https://x/c.jpg", trackCount: 2059, playCount: 1000000),
+            AudiobookHit(source: .missevan, title: "诡秘之主 广播剧", trackCount: 100),
+            AudiobookHit(source: .weread, title: "诡秘之主 点评", trackCount: 1)
+        ]
+        let ranked = AudiobookScraper.rankCandidates(hits, query: "诡秘之主")
+        XCTAssertEqual(ranked.count, 3)
+        XCTAssertEqual(ranked.first?.title, "诡秘之主")
+        XCTAssertEqual(ranked.first?.source, .ximalaya)
+        XCTAssertTrue(ranked.contains { $0.title == "无关书名" })
+        // 任意关键词不强制标题匹配：仍返回候选而不是空
+        let other = AudiobookScraper.rankCandidates(hits, query: "完全不同的关键词")
+        XCTAssertEqual(other.count, 3)
+        XCTAssertFalse(other.contains { $0.title == "诡秘之主 点评" })
+    }
+
+    func testManualFolderMergeOrderUndoAndCodable() throws {
+        let selA = FolderMergeSelection(dirId: "d1", dirPath: "音书/有声/书/1-400", name: "1-400", trackCount: 2)
+        let selB = FolderMergeSelection(dirId: "d2", dirPath: "音书/有声/书/401-800", name: "401-800", trackCount: 3)
+        let v1 = BookVolume(dirId: selA.dirId, dirPath: selA.dirPath, name: selA.name, trackCount: selA.trackCount)
+        let v2 = BookVolume(dirId: selB.dirId, dirPath: selB.dirPath, name: selB.name, trackCount: selB.trackCount)
+        XCTAssertNotEqual(
+            ManualFolderMerge.mergedDirId(sourceId: "s1", volumeDirIds: ["d1", "d2"]),
+            ManualFolderMerge.mergedDirId(sourceId: "s1", volumeDirIds: ["d1"])
+        )
+        XCTAssertEqual(
+            ManualFolderMerge.mergedDirId(sourceId: "s1", volumeDirIds: ["d1", "d2"]),
+            ManualFolderMerge.mergedDirId(sourceId: "s1", volumeDirIds: ["d1", "d2"])
+        )
+        let merged = ManualFolderMerge.makeMergedBook(
+            sourceId: "s1", parentPath: "音书/有声/书", title: "我的26岁女房客",
+            volumes: [v2, v1], coverItemId: nil, totalSize: 500, now: 1000
+        )
+        XCTAssertEqual(merged.volumeDirs?.map { $0.dirId }, ["d2", "d1"])
+        XCTAssertEqual(merged.trackCount, 5)
+        XCTAssertEqual(merged.totalSize, 500)
+        XCTAssertEqual(merged.title, "我的26岁女房客")
+        XCTAssertEqual(merged.rootId, ManualFolderMerge.rootId)
+        let record = ManualBookMerge(
+            id: merged.id, sourceId: "s1", mergedBookId: merged.id,
+            volumeDirIds: ["d2", "d1"], previousBooks: [], createdAt: 1000
+        )
+        let round = try JSONDecoder().decode(ManualBookMerge.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(round, record)
+        let individuals = ManualFolderMerge.individualBooks(record: record, mergedBook: merged, now: 2000)
+        XCTAssertEqual(individuals.map { $0.dirId }, ["d2", "d1"])
+        XCTAssertEqual(Set(individuals.map { $0.id }).count, 2)
+        XCTAssertEqual(individuals.first?.trackCount, 3)
+        XCTAssertEqual(individuals.first?.title, "书")
     }
 }

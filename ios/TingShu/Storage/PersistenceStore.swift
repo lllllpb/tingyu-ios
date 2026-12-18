@@ -16,6 +16,7 @@ final class PersistenceStore {
         static let bookmarks = "bookmarks.json"
         static let libraryRoots = "library_roots.json"
         static let books = "books.json"
+        static let manualMerges = "manual_merges.json"
     }
 
     init(root: URL) {

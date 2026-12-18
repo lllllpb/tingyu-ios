@@ -64,9 +64,16 @@ final class MediaResolver: @unchecked Sendable {
         if let volumes = book.volumeDirs, !volumes.isEmpty {
             let parentDirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(book.dirId, sourceId: source.id))
             // 阶段 E：父目录直属音频与各卷音频并发拉取（分卷最多 3 路），最后按原卷序拼接。
+            // 手动合并书的 dirId 是合成 id，父目录列表失败时只播各卷，不阻断读取。
             async let parentTask = listAll(source: source, dirId: parentDirId)
             let volumeItems = try await collectVolumeAudio(source: source, volumes: volumes)
-            var out = MediaSorter.audioList(try await parentTask.items)
+            let parentItems: [MediaItem]
+            do {
+                parentItems = try await parentTask.items
+            } catch {
+                parentItems = []
+            }
+            var out = MediaSorter.audioList(parentItems)
             out.append(contentsOf: volumeItems)
             return out
         }
