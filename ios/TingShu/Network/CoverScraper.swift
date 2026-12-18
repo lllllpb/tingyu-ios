@@ -102,8 +102,12 @@ final class CoverScraper: @unchecked Sendable {
             )
         }
 
-        let cleaned = ScrapeNaming.cleanBookTitle(book.folderName.isEmpty ? book.title : book.folderName)
-        let candidates = Self.candidates(cleaned: cleaned, folderName: book.folderName, override: override)
+        let rawFolder = book.folderName.isEmpty ? book.title : book.folderName
+        let effectiveFolder = LibraryScanner.isVolumeOrContainerName(rawFolder)
+            ? LibraryScanner.effectiveBookName(folderName: rawFolder, dirPath: book.dirPath)
+            : rawFolder
+        let cleaned = ScrapeNaming.cleanBookTitle(effectiveFolder)
+        let candidates = Self.candidates(cleaned: cleaned, folderName: effectiveFolder, override: override)
         var outcome = CoverScrapeOutcome()
 
         // 1) 目录内自带封面（锁定封面，但继续补刮文本元数据）

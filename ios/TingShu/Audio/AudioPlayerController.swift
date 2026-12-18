@@ -253,7 +253,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         log.append("playIndex \(index + 1)/\(queue.count): \(item.name) start=\(String(format: "%.1f", startPos))s")
 
         if item.needsTranscode {
-            let message = ".\(item.ext) 需要扩展解码器（二期 SFBAudioEngine），可先转码为 m4b/mp3"
+            let message = ".\(item.ext) 为非 iOS 原生格式，已识别入库，播放需后续扩展解码器（可先转码为 m4b/mp3）"
             state.err = message
             lastErrorMessage = message
             state.prep = false
@@ -339,6 +339,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     /// 对应 APK `ensureCover`：当前专辑无刮削记录且标题非空时静默刮一次；拿到封面才写记录（不覆盖已有记录）。
+    /// 直接播放分卷子目录且未命中已有 volumeBook 时，使用解析后的父书名（如 我的26岁女房客）而非 1-400。
     private func ensureCoverIfNeeded(source: Source) {
         guard !folderName.isEmpty else { return }
         let folderKey = currentDirId.isEmpty ? source.id : currentDirId
@@ -346,26 +347,45 @@ final class AudioPlayerController: NSObject, ObservableObject {
         let attemptKey = "\(source.id)|\(folderKey)"
         guard !coverScrapeAttempted.contains(attemptKey) else { return }
         coverScrapeAttempted.insert(attemptKey)
-        let folder = folderName
-        let srcName = source.name
+        let rawFolder = folderName
         let path = currentDirPath
+        let folder = LibraryScanner.isVolumeOrContainerName(rawFolder)
+            ? LibraryScanner.effectiveBookName(folderName: rawFolder, dirPath: path)
+            : rawFolder
+        let srcName = source.name
         let srcId = source.id
+        let cleaned = ScrapeNaming.cleanBookTitle(folder)
+        let synthetic = Book(
+            sourceId: srcId,
+            dirId: folderKey == srcId ? "" : folderKey,
+            dirPath: path,
+            folderName: folder,
+            title: cleaned
+        )
         Task { [weak self] in
             guard let self else { return }
-            let outcome = await self.resolver.scrapeAlbum(folderName: folder)
-            guard !outcome.cover.isEmpty else { return }
+            let scraper = CoverScraper()
+            let outcome = await scraper.scrape(book: synthetic)
+            let cover = outcome.coverURL
+            guard !cover.isEmpty else { return }
             // 异步期间可能已被手动刮削 / 批量刮削写入：已有记录则不覆盖
             guard self.store.albumMeta(srcId: srcId, folderId: folderKey) == nil else { return }
             var record = AlbumMeta(srcId: srcId, srcName: srcName, id: folderKey, path: path, name: folder)
-            record.title = outcome.title.isEmpty ? folder : outcome.title
-            record.author = outcome.author
-            record.narrator = outcome.narrator
-            record.desc = outcome.desc
-            record.cover = outcome.cover
-            record.url = outcome.url
+            record.title = ScrapeNaming.cleanBookTitle(outcome.title?.isEmpty == false ? (outcome.title ?? cleaned) : cleaned)
+            if let a = outcome.author, !a.isEmpty { record.author = a }
+            if let n = outcome.narrator, !n.isEmpty { record.narrator = n }
+            if let d = outcome.desc, !d.isEmpty { record.desc = d }
+            if let c = outcome.category, !c.isEmpty { record.category = c }
+            if let m = outcome.metaSource, !m.isEmpty { record.metaSource = m }
+            if let tags = outcome.tags, !tags.isEmpty { record.tags = tags }
+            if let finished = outcome.isFinished { record.isFinished = finished }
+            if let u = outcome.url, !u.isEmpty { record.url = u }
+            record.cover = cover
+            record.coverFrom = outcome.coverSource.rawValue
+            record.failed = false
             record.at = Date().timeIntervalSince1970 * 1000
             self.store.setAlbumMeta(record, srcId: srcId, folderId: folderKey)
-            self.onCoverScraped?(outcome.cover)
+            self.onCoverScraped?(cover)
             self.updateNowPlaying()
         }
     }

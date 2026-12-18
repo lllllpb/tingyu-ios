@@ -173,7 +173,7 @@ enum ScrapeNaming {
     // MARK: - 阶段 B：书名清洗（书库扫描 / 封面链用）
 
     private static let bracketPairPattern = "[【\\[（(][^】\\]）)]{0,40}[】\\]）)]"
-    private static let bracketNoisePattern = "(完结|畅听|精校|精修|完整版?|无删减|全本|全集|免费|有声书|有声剧|多人有声剧|广播剧|播讲|演播|主讲|主播|朗读|配音|听书|第?[0-9一二三四五六七八九十]+季|\\d+\\s*[-~—–至]\\s*\\d+\\s*[集回章话]|全?\\s*\\d+\\s*[集回章话]|(?:mp3|m4a|m4b|flac|aac|wav|ape|ogg|opus|wma|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK]))"
+    private static let bracketNoisePattern = "(完结|畅听|精校|精修|完整版?|无删减|全本|全集|免费|有声书|有声剧|多人有声剧|广播剧|播讲|演播|主讲|主播|朗读|配音|听书|第?[0-9一二三四五六七八九十]+季|\\d+\\s*[-~—–至]\\s*\\d+\\s*[集回章话卷部册]?|全?\\s*\\d+\\s*[集回章话]|(?:mp3|m4a|m4b|flac|aac|wav|ape|ogg|opus|wma|aiff?|aifc|caf|alac|amr|ac3|eac3|flv|asf|rmvb|rm|mov|m4v|mkv|webm|avi|3gp|wv|tta|dsf|dff|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK]))"
 
     /// 剥离方括号/书名号标签、集数范围与音质格式尾缀，得到干净书名。
     /// 与 `parseName` / `nameCandidates` 相互独立，不改变它们的既有输出。
@@ -200,8 +200,10 @@ enum ScrapeNaming {
         text = replace("(?:全|共)\\s*\\d+\\s*[集回章话]", " ", text)
         text = replace("更新至\\s*\\d+\\s*[集回章话]", " ", text)
         text = replace("\\d+\\s*[集回章话]", " ", text)
+        // 末尾孤立区间尾缀（如「我的26岁女房客 1-400」「书 801-1200(完)」），不误伤「1984」「我的26岁女房客」
+        text = replace("(?<=[^\\d\\s])[\\s_\\-]*\\d{1,5}\\s*[-~—–至]\\s*\\d{1,5}\\s*(?:[集回章话卷部册])?(?:\\s*[(（]?(?:完|完结|全|终)\\s*[)）]?)?\\s*$", " ", text)
         // 音质 / 格式尾缀（独立 token，避免误伤书名里的字母）
-        text = replace("(?<![A-Za-z0-9])(?:mp3|m4a|m4b|flac|aac|wav|ape|ogg|opus|wma|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK])(?![A-Za-z0-9])", " ", text)
+        text = replace("(?<![A-Za-z0-9])(?:mp3|m4a|m4b|m4r|m4p|flac|aac|wav|aif|aiff|aifc|caf|alac|mp2|mp1|mpa|ape|ogg|oga|opus|spx|wma|asf|wv|mpc|tta|amr|awb|ac3|eac3|ec3|dsf|dff|ra|rmvb|rm|mka|weba|pcm|midi?|mp4|m4v|mov|mkv|flv|f4a|f4v|webm|avi|3gp|3g2|ts|m2ts|mpg|mpeg|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK])(?![A-Za-z0-9])", " ", text)
         // 既有噪音词与季号
         text = replace(tokenPattern, " ", text)
         text = replace(seasonPattern, " ", text)

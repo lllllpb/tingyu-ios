@@ -228,6 +228,114 @@ final class LibraryService: ObservableObject {
         }
     }
 
+    /// 浏览页 / 批量刮削面板目标刮削：与书库刮削共用阶段 C `CoverScraper` 多源有声书链；
+    /// 目标命中 AlbumMeta 与 `store.books`（含分卷父书）时同步回填元数据与封面。
+    @discardableResult
+    func scrapeAlbumTarget(
+        sourceId: String,
+        sourceName: String,
+        targetId: String,
+        targetName: String,
+        targetPath: String
+    ) async -> CoverScrapeOutcome? {
+        guard let source = store.source(id: sourceId) else { return nil }
+        let effectiveName = LibraryScanner.isVolumeOrContainerName(targetName)
+            ? LibraryScanner.effectiveBookName(folderName: targetName, dirPath: targetPath)
+            : targetName
+        let cleaned = ScrapeNaming.cleanBookTitle(effectiveName)
+        let normalizedTargetId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(targetId, sourceId: sourceId))
+        let syntheticId = Book.makeId(sourceId: sourceId, dirId: normalizedTargetId)
+        let synthetic = Book(
+            sourceId: sourceId,
+            rootId: "",
+            dirId: normalizedTargetId,
+            dirPath: targetPath,
+            folderName: effectiveName,
+            title: cleaned
+        )
+        let coverItem = await findCoverItem(book: synthetic, source: source)
+        let coversDir = self.coversDir
+        let resolver = self.resolver
+        let dirProvider: @Sendable (Book) async -> String? = { _ in
+            guard let item = coverItem else { return nil }
+            return await DirectoryCoverCache.materialize(
+                source: source,
+                item: item,
+                bookId: syntheticId,
+                resolver: resolver,
+                coversDir: coversDir
+            )
+        }
+        let scraper = CoverScraper(directoryProvider: dirProvider)
+        let outcome = await scraper.scrape(book: synthetic)
+        let now = Date().timeIntervalSince1970 * 1000
+        let metaId = targetId.isEmpty ? sourceId : targetId
+        var record = store.albumMeta(srcId: sourceId, folderId: metaId)
+            ?? AlbumMeta(srcId: sourceId, srcName: sourceName, id: metaId, path: targetPath, name: effectiveName)
+        record.name = effectiveName
+        record.path = targetPath
+        if let t = outcome.title, !t.isEmpty {
+            record.title = t
+        } else if record.title.isEmpty || record.title == targetName || record.title == effectiveName {
+            record.title = cleaned
+        }
+        if let a = outcome.author, !a.isEmpty { record.author = a }
+        if let n = outcome.narrator, !n.isEmpty { record.narrator = n }
+        if let d = outcome.desc, !d.isEmpty { record.desc = d }
+        if let c = outcome.category, !c.isEmpty { record.category = c }
+        if let m = outcome.metaSource, !m.isEmpty { record.metaSource = m }
+        if let tags = outcome.tags, !tags.isEmpty { record.tags = tags }
+        if let finished = outcome.isFinished { record.isFinished = finished }
+        if let u = outcome.url, !u.isEmpty { record.url = u }
+        let hasAnyMeta = outcome.title?.isEmpty == false
+            || outcome.author?.isEmpty == false
+            || outcome.narrator?.isEmpty == false
+            || outcome.desc?.isEmpty == false
+            || !outcome.coverURL.isEmpty
+        if !outcome.coverURL.isEmpty {
+            record.cover = outcome.coverURL
+            record.coverFrom = outcome.coverSource.rawValue
+        }
+        record.failed = !hasAnyMeta
+        record.at = now
+        store.setAlbumMeta(record, srcId: sourceId, folderId: metaId)
+
+        let matchedBook = store.book(id: syntheticId)
+            ?? store.book(id: Book.makeId(sourceId: sourceId, dirId: targetId))
+            ?? store.books.first { book in
+                guard book.sourceId == sourceId, let volumes = book.volumeDirs else { return false }
+                return volumes.contains { volume in
+                    LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(volume.dirId, sourceId: sourceId)) == normalizedTargetId
+                        || volume.dirId == targetId
+                }
+            }
+        if var book = matchedBook {
+            if let t = outcome.title, !t.isEmpty {
+                book.title = t
+            } else if book.title.isEmpty || book.title == targetName {
+                book.title = cleaned
+            }
+            if let a = outcome.author, !a.isEmpty { book.author = a }
+            if let n = outcome.narrator, !n.isEmpty { book.narrator = n }
+            if let d = outcome.desc, !d.isEmpty { book.desc = d }
+            if let c = outcome.category, !c.isEmpty { book.category = c }
+            if let m = outcome.metaSource, !m.isEmpty { book.metaSource = m }
+            if let tags = outcome.tags, !tags.isEmpty { book.tags = tags }
+            if let finished = outcome.isFinished { book.isFinished = finished }
+            if !outcome.coverURL.isEmpty {
+                book.coverURL = outcome.coverURL
+                book.coverSource = outcome.coverSource
+            } else if book.coverURL.isEmpty {
+                book.coverSource = .vector
+            }
+            book.scrapedAt = now
+            store.updateBook(book)
+        }
+        if !outcome.coverURL.isEmpty { covers.load(coverURL: outcome.coverURL) }
+        log.append("批量刮削 \(effectiveName) cover=\(outcome.coverSource.rawValue) meta=\(outcome.metaSource ?? "-")")
+        return outcome
+    }
+
     private func scrapeAndStore(book: Book, coverItem: MediaItem?, query: String?, lock: Bool, allowDirectory: Bool) async {
         guard let source = store.source(id: book.sourceId) else { return }
         let current = store.book(id: book.id) ?? book

@@ -241,7 +241,7 @@ final class CoreLogicTests: XCTestCase {
     }
 
     func testExtendedFormatsKeptAndFlagged() {
-        XCTAssertEqual(AudioExt.all.count, 13)
+        XCTAssertEqual(AudioExt.all.count, 56)
         XCTAssertTrue(AudioExt.isAudio("ogg"))
         XCTAssertTrue(AudioExt.isAudio("MKV"))
         XCTAssertFalse(AudioExt.isNativelyPlayable("ogg"))
@@ -1276,8 +1276,8 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/mp4"))
         XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/mp4; codecs=mp4a.40.2"))
         XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/quicktime"))
-        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("video/webm"))
-        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("video/x-matroska"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/webm"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/x-matroska"))
 
         // 前导 0x00 填充后 ID3 / MPEG 帧同步仍可识别（扫描前 64 字节）
         let paddedID3 = Data([0, 0, 0, 0]) + Data("ID3".utf8) + Data(repeating: 0, count: 16)
@@ -1657,6 +1657,337 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(outcome.isFinished, true)
         XCTAssertEqual(outcome.author, "猫腻")
         XCTAssertEqual(outcome.category, "有声书")
+    }
+
+    // MARK: - 阶段 D：分卷父书名回溯 / 旧残留吸收 / 全格式识别 / 批量刮削规划
+
+    func testVolumeDirectoryNameRecognitionExtendedAndEffectiveBookName() {
+        for name in [
+            "1-400", "401-800", "801-1200", "001~400", "801-1200(完)", "801-1200完结", "1-400集",
+            "第1-400回", "第1卷", "第2部", "第3册", "第4集", "第5季", "第6篇", "第7辑",
+            "卷一", "卷1", "上", "中", "下", "前", "后", "续", "终", "番外", "花絮", "彩蛋", "全集",
+            "上中下", "上中下册", "CD1", "Disc 1", "Part 1", "Vol.1", "Volume 2", "Season 1", "S01",
+            "我的26岁女房客 1-400"
+        ] {
+            XCTAssertTrue(LibraryScanner.isVolumeDirectoryName(name), "应为分卷: \(name)")
+        }
+        for name in ["我的26岁女房客", "1984", "三体 第2季", "音书", "有声", "封面", "资料", "1", ""] {
+            XCTAssertFalse(LibraryScanner.isVolumeDirectoryName(name), "不应为分卷: \(name)")
+        }
+        for name in ["mp3", "M4A", "音频", "audio", "flac"] {
+            XCTAssertTrue(LibraryScanner.isVolumeOrContainerName(name), "应为容器: \(name)")
+        }
+        XCTAssertTrue(LibraryScanner.isVolumeOrContainerName("1-400"))
+        XCTAssertFalse(LibraryScanner.isVolumeOrContainerName("我的26岁女房客"))
+        XCTAssertFalse(LibraryScanner.isContainerDirectoryName("1-400"))
+
+        XCTAssertEqual(
+            LibraryScanner.effectiveBookName(folderName: "1-400", dirPath: "音书/有声/我的26岁女房客/1-400"),
+            "我的26岁女房客"
+        )
+        XCTAssertEqual(
+            LibraryScanner.effectiveBookName(folderName: "CD1", dirPath: "书/我的书/1-400/CD1"),
+            "我的书"
+        )
+        XCTAssertEqual(
+            LibraryScanner.effectiveBookName(folderName: "我的26岁女房客", dirPath: "音书/有声/我的26岁女房客"),
+            "我的26岁女房客"
+        )
+        XCTAssertEqual(LibraryScanner.effectiveBookName(folderName: "1-400", dirPath: "1-400"), "1-400")
+    }
+
+    func testLibraryScannerMergesVolumesWithFlvWmaAndNoiseSubdirs() async {
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-nv", name: "我的26岁女房客", dir: true)],
+            "d-nv": [
+                MediaItem(id: "d-1", name: "1-400", dir: true),
+                MediaItem(id: "d-2", name: "401-800", dir: true),
+                MediaItem(id: "d-3", name: "801-1200(完)", dir: true),
+                MediaItem(id: "d-cover", name: "封面", dir: true),
+                MediaItem(id: "d-text", name: "文本", dir: true),
+                MediaItem(id: "img", name: "cover.jpg", dir: false, ext: "jpg")
+            ],
+            "d-1": [
+                MediaItem(id: "f1", name: "001.mp3", dir: false, size: 100, ext: "mp3"),
+                MediaItem(id: "f2", name: "002.flv", dir: false, size: 200, ext: "flv"),
+                MediaItem(id: "d-1a", name: "mp3", dir: true)
+            ],
+            "d-1a": [MediaItem(id: "f3", name: "003.wma", dir: false, size: 300, ext: "wma")],
+            "d-2": [
+                MediaItem(id: "g1", name: "401.mp3", dir: false, size: 200, ext: "mp3"),
+                MediaItem(id: "g2", name: "402.wma", dir: false, size: 200, ext: "wma")
+            ],
+            "d-3": [MediaItem(id: "h1", name: "801.flv", dir: false, size: 300, ext: "flv")],
+            "d-cover": [MediaItem(id: "img2", name: "poster.png", dir: false, ext: "png")],
+            "d-text": [MediaItem(id: "t1", name: "readme.txt", dir: false, ext: "txt")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"),
+            source: source
+        )
+        XCTAssertEqual(result.books.count, 1)
+        let book = result.books[0]
+        XCTAssertEqual(book.folderName, "我的26岁女房客")
+        XCTAssertEqual(book.title, "我的26岁女房客")
+        XCTAssertEqual(book.dirId, "d-nv")
+        XCTAssertEqual(book.volumeDirs?.map { $0.name }, ["1-400", "401-800", "801-1200(完)"])
+        XCTAssertEqual(book.volumeDirs?.map { $0.trackCount }, [3, 2, 1])
+        XCTAssertEqual(book.trackCount, 6)
+        XCTAssertEqual(book.totalSize, 1300)
+        XCTAssertEqual(book.coverItemId, "img")
+    }
+
+    func testLibraryScannerSingleVolumeWithParentDirectAudio() async {
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-solo", name: "单卷书", dir: true)],
+            "d-solo": [
+                MediaItem(id: "p0", name: "试听.mp3", dir: false, size: 50, ext: "mp3"),
+                MediaItem(id: "d-only", name: "1-400", dir: true),
+                MediaItem(id: "d-aux", name: "资料", dir: true)
+            ],
+            "d-only": [
+                MediaItem(id: "p1", name: "001.flv", dir: false, size: 60, ext: "flv"),
+                MediaItem(id: "p2", name: "002.wma", dir: false, size: 60, ext: "wma")
+            ],
+            "d-aux": [MediaItem(id: "t", name: "note.txt", dir: false, ext: "txt")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"),
+            source: source
+        )
+        XCTAssertEqual(result.books.count, 1)
+        let book = result.books[0]
+        XCTAssertEqual(book.folderName, "单卷书")
+        XCTAssertEqual(book.title, "单卷书")
+        XCTAssertEqual(book.volumeDirs?.map { $0.name }, ["1-400"])
+        XCTAssertEqual(book.trackCount, 3)
+        XCTAssertEqual(book.totalSize, 170)
+    }
+
+    func testLibraryScannerRootNeverMergesVolumeSubdirs() async {
+        let tree: [String: [MediaItem]] = [
+            "": [
+                MediaItem(id: "d-1", name: "1-400", dir: true),
+                MediaItem(id: "d-2", name: "401-800", dir: true)
+            ],
+            "d-1": [MediaItem(id: "a", name: "a.mp3", dir: false, ext: "mp3")],
+            "d-2": [MediaItem(id: "b", name: "b.wma", dir: false, ext: "wma")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"),
+            source: source
+        )
+        XCTAssertEqual(result.books.count, 2)
+        XCTAssertEqual(Set(result.books.map { $0.dirId }), Set(["d-1", "d-2"]))
+        XCTAssertTrue(result.books.allSatisfy { $0.volumeDirs == nil })
+    }
+
+    func testLibraryScannerVolumeLeafFallsBackToParentBookName() async {
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-nv", name: "我的26岁女房客", dir: true)],
+            "d-nv": [
+                MediaItem(id: "d-1", name: "1-400", dir: true),
+                MediaItem(id: "d-other", name: "第二本书", dir: true)
+            ],
+            "d-1": [MediaItem(id: "a", name: "a.mp3", dir: false, ext: "mp3")],
+            "d-other": [MediaItem(id: "b", name: "b.mp3", dir: false, ext: "mp3")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let result = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"),
+            source: source
+        )
+        XCTAssertEqual(result.books.count, 2)
+        let volumeLeaf = result.books.first { $0.dirId == "d-1" }
+        XCTAssertEqual(volumeLeaf?.folderName, "我的26岁女房客")
+        XCTAssertEqual(volumeLeaf?.title, "我的26岁女房客")
+        XCTAssertFalse(result.books.contains { $0.folderName == "1-400" })
+    }
+
+    func testMergeAbsorbsOldVolumeResidue() {
+        let parent = Book(
+            sourceId: "s1", rootId: "r1", dirId: "d-nv", dirPath: "书/我的26岁女房客",
+            folderName: "我的26岁女房客", title: "我的26岁女房客",
+            volumeDirs: [
+                BookVolume(dirId: "d-1", dirPath: "书/我的26岁女房客/1-400", name: "1-400", trackCount: 2),
+                BookVolume(dirId: "d-2", dirPath: "书/我的26岁女房客/401-800", name: "401-800", trackCount: 2)
+            ]
+        )
+        let oldSingleRoot = "single-abc"
+        let oldOne = Book(id: "s1|d-1", sourceId: "s1", rootId: oldSingleRoot, dirId: "d-1", folderName: "1-400", title: "1-400")
+        let oldTwo = Book(id: "s1|d-2", sourceId: "s1", rootId: "", dirId: "d-2", folderName: "401-800", title: "401-800")
+        let other = Book(id: "s1|d-x", sourceId: "s1", rootId: "r2", dirId: "d-x", folderName: "别的书", title: "别的书")
+        let merged = LibraryScanner.merge(scanned: [parent], existing: [oldOne, oldTwo, other], rootId: "r1")
+        XCTAssertNotNil(merged.first { $0.id == "s1|d-nv" })
+        XCTAssertNil(merged.first { $0.id == "s1|d-1" })
+        XCTAssertNil(merged.first { $0.id == "s1|d-2" })
+        XCTAssertNotNil(merged.first { $0.id == "s1|d-x" })
+    }
+
+    func testBrowseScrapeTargetPlannerNormalizesVolumesAndCategory() {
+        let crumbs = [
+            ScrapePlanCrumb(id: "", name: "夸克", path: ""),
+            ScrapePlanCrumb(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")
+        ]
+        let volumes = ["1-400", "401-800", "801-1200"].map {
+            ScrapePlanFolder(id: "d-V-" + $0, name: $0, path: "音书/有声/我的26岁女房客/" + $0)
+        }
+        let noise = ScrapePlanFolder(id: "d-cover", name: "封面", path: "音书/有声/我的26岁女房客/封面")
+        let setPlan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-nv", currentName: "我的26岁女房客",
+            currentPath: "音书/有声/我的26岁女房客",
+            subfolders: [noise] + volumes, breadcrumbs: crumbs
+        )
+        XCTAssertEqual(setPlan, [ScrapePlanTarget(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")])
+
+        let insideCrumbs = crumbs + [
+            ScrapePlanCrumb(id: "d-V-1-400", name: "1-400", path: "音书/有声/我的26岁女房客/1-400")
+        ]
+        let inside = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-V-1-400", currentName: "1-400",
+            currentPath: "音书/有声/我的26岁女房客/1-400",
+            subfolders: [], breadcrumbs: insideCrumbs
+        )
+        XCTAssertEqual(inside, [ScrapePlanTarget(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")])
+
+        // 面包屑没有父书 crumb 时用路径回溯，且绝不拿最顶层来源名当书名
+        let shallowCrumbs = [
+            ScrapePlanCrumb(id: "", name: "夸克云盘", path: ""),
+            ScrapePlanCrumb(id: "d-V-1-400", name: "1-400", path: "音书/有声/我的26岁女房客/1-400")
+        ]
+        let fallback = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-V-1-400", currentName: "1-400",
+            currentPath: "音书/有声/我的26岁女房客/1-400",
+            subfolders: [], breadcrumbs: shallowCrumbs
+        )
+        XCTAssertEqual(fallback, [ScrapePlanTarget(id: "d-V-1-400", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客/1-400")])
+
+        // 分类目录：并列多本不同书名，逐目录列出，不合并
+        let category = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-ys", currentName: "有声", currentPath: "音书/有声",
+            subfolders: [
+                ScrapePlanFolder(id: "d-a", name: "书A", path: "音书/有声/书A"),
+                ScrapePlanFolder(id: "d-b", name: "书B", path: "音书/有声/书B")
+            ],
+            breadcrumbs: [ScrapePlanCrumb(id: "", name: "夸克", path: ""), ScrapePlanCrumb(id: "d-ys", name: "有声", path: "音书/有声")]
+        )
+        XCTAssertEqual(category.map { $0.name }, ["书A", "书B"])
+        XCTAssertEqual(category.map { $0.id }, ["d-a", "d-b"])
+
+        // 来源根目录绝不做分卷集折叠
+        let rootPlan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "", currentName: "夸克", currentPath: "",
+            subfolders: [
+                ScrapePlanFolder(id: "d-1", name: "1-400", path: "1-400"),
+                ScrapePlanFolder(id: "d-2", name: "401-800", path: "401-800")
+            ],
+            breadcrumbs: [ScrapePlanCrumb(id: "", name: "夸克", path: "")]
+        )
+        XCTAssertEqual(rootPlan.count, 2)
+        XCTAssertEqual(rootPlan.map { $0.name }, ["1-400", "401-800"])
+    }
+
+    func testCleanBookTitleNewNoiseFormatsAndTrailingRange() {
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("我的26岁女房客 1-400"), "我的26岁女房客")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("我的26岁女房客（1-400）"), "我的26岁女房客")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("书 801-1200(完)"), "书")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("我的26岁女房客"), "我的26岁女房客")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("1984"), "1984")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("三体 FLV"), "三体")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("诡秘之主 MKV"), "诡秘之主")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("盗墓笔记 WMA"), "盗墓笔记")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("【FLV】天官赐福"), "天官赐福")
+    }
+
+    func testAudioExtExpandedNativeAndExtendedLayers() {
+        XCTAssertEqual(AudioExt.all.count, 56)
+        for ext in ["flv", "wma", "aiff", "caf", "alac", "m4r", "mov", "mkv", "webm", "avi", "3gp", "3g2", "ts", "m2ts", "aac", "ogg"] {
+            XCTAssertTrue(AudioExt.isAudio(ext), "应识别: \(ext)")
+        }
+        XCTAssertTrue(AudioExt.isAudio("FLV"))
+        for ext in ["mp3", "m4a", "m4b", "m4r", "aac", "flac", "wav", "aiff", "caf", "alac", "ac3", "eac3", "amr", "mov", "3g2"] {
+            XCTAssertTrue(AudioExt.isNativelyPlayable(ext), "应原生可播: \(ext)")
+        }
+        for ext in ["wma", "flv", "ogg", "opus", "ape", "mkv", "rm", "webm", "avi"] {
+            XCTAssertFalse(AudioExt.isNativelyPlayable(ext), "应为扩展格式: \(ext)")
+        }
+        XCTAssertTrue(MediaItem(id: "1", name: "a.wma", dir: false, ext: "wma").needsTranscode)
+        XCTAssertTrue(MediaItem(id: "2", name: "a.flv", dir: false, ext: "flv").needsTranscode)
+        XCTAssertFalse(MediaItem(id: "3", name: "a.aiff", dir: false, ext: "aiff").needsTranscode)
+        XCTAssertFalse(MediaItem(id: "4", name: "a.mov", dir: false, ext: "mov").needsTranscode)
+    }
+
+    func testQuarkParsingTrimTrailingSpaceAndMIMEExtension() {
+        XCTAssertEqual(QuarkParsing.extensionOf(" 第1集.MP3  "), "mp3")
+        XCTAssertEqual(QuarkParsing.extensionOf("file.FLV"), "flv")
+        XCTAssertEqual(QuarkParsing.extensionOf("noext"), "")
+        XCTAssertEqual(QuarkParsing.extensionOf(".mp3"), "")
+        XCTAssertEqual(QuarkParsing.extensionOf("a.verylongext"), "")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("video/x-flv"), "flv")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("audio/x-ms-wma"), "wma")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("audio/mpeg"), "mp3")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("video/mp4; codecs=avc1"), "mp4")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("video/x-ms-asf"), "asf")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("audio/x-aiff"), "aiff")
+        XCTAssertEqual(QuarkParsing.extensionFromMIME("application/octet-stream"), "")
+
+        let json = """
+        {"data":{"list":[
+          {"fid":"1","file_name":"第1集.flv","file_type":1,"format_type":"audio/mpeg","size":10},
+          {"fid":"2","file_name":"第2集","file_type":1,"format_type":"video/x-flv","size":20},
+          {"fid":"3","file_name":"第3集 ","file_type":1,"format_type":"audio/x-ms-wma","size":30},
+          {"fid":"4","file_name":"第4集.wma","file_type":1,"format_type":"audio/x-ms-wma","size":30}
+        ]}}
+        """
+        let parsed = QuarkParsing.parseList(Data(json.utf8))
+        XCTAssertEqual(parsed?.items.map { $0.ext }, ["flv", "flv", "wma", "wma"])
+        XCTAssertEqual(parsed?.items.map { $0.name }, ["第1集.flv", "第2集", "第3集 ", "第4集.wma"])
+    }
+
+    func testAudioMagicNewContainers() {
+        XCTAssertEqual(AudioMagic.sniff(Data([0x46, 0x4C, 0x56, 0x01, 0, 0, 0, 0])), .flv)
+        XCTAssertEqual(AudioMagic.sniff(Data([0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11])), .asf)
+        XCTAssertEqual(AudioMagic.sniff(Data("#!AMR".utf8) + Data(repeating: 0, count: 4)), .amr)
+        XCTAssertEqual(AudioMagic.sniff(Data("caff".utf8) + Data(repeating: 0, count: 4)), .caf)
+        XCTAssertEqual(AudioMagic.sniff(Data(".RMF".utf8) + Data(repeating: 0, count: 4)), .rm)
+        XCTAssertEqual(AudioMagic.sniff(Data("RIFF".utf8) + Data([0, 0, 0, 0]) + Data("AVI ".utf8)), .avi)
+        XCTAssertEqual(AudioMagic.sniff(Data([0, 0, 0, 0]) + Data([0x46, 0x4C, 0x56, 0x01]) + Data(repeating: 0, count: 8)), .flv)
+        XCTAssertNil(AudioMagic.sniff(Data("{\"status\":401}".utf8)))
+    }
+
+    func testAudioResponsePolicyAndProxyWireNewFormats() {
+        for type in ["video/x-flv", "video/x-ms-asf", "video/x-matroska", "video/webm", "video/3gpp", "video/x-m4v", "video/avi", "audio/x-ms-wma", "audio/x-flac"] {
+            XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType(type), "应放行: \(type)")
+        }
+        for type in ["text/plain", "image/jpeg", "application/json", "application/xml", "video/x-unknown"] {
+            XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType(type), "应拒收: \(type)")
+        }
+        XCTAssertEqual(ProxyWire.contentType(for: "FLV"), "video/x-flv")
+        XCTAssertEqual(ProxyWire.contentType(for: "wma"), "audio/x-ms-wma")
+        XCTAssertEqual(ProxyWire.contentType(for: "asf"), "audio/x-ms-asf")
+        XCTAssertEqual(ProxyWire.contentType(for: "aiff"), "audio/aiff")
+        XCTAssertEqual(ProxyWire.contentType(for: "caf"), "audio/x-caf")
+        XCTAssertEqual(ProxyWire.contentType(for: "amr"), "audio/amr")
+        XCTAssertEqual(ProxyWire.contentType(for: "mov"), "video/quicktime")
+        XCTAssertEqual(ProxyWire.contentType(for: "mkv"), "video/x-matroska")
+        XCTAssertEqual(ProxyWire.contentType(for: "ape"), "audio/x-ape")
+        XCTAssertEqual(ProxyWire.contentType(for: "alac"), "audio/mp4")
+        XCTAssertEqual(ProxyWire.contentType(for: "ac3"), "audio/ac3")
+        XCTAssertEqual(ProxyWire.contentType(for: " M4B "), "audio/mp4")
+    }
+
+    func testCoverScraperUsesParentBookNameForVolumeFolder() async {
+        let probe = ProviderProbe()
+        let book = Book(
+            sourceId: "s1", dirId: "d-1", dirPath: "音书/有声/我的26岁女房客/1-400",
+            folderName: "1-400", title: "1-400"
+        )
+        _ = await makeCoverScraper(probe).scrape(book: book)
+        XCTAssertTrue(probe.queries.contains { $0.contains("我的26岁女房客") })
+        XCTAssertFalse(probe.queries.contains { $0.contains("1-400") })
     }
 
 }

@@ -38,7 +38,7 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
     var maxDepth: Int
     var lastScannedAt: Double
 
-    init(id: String = "", sourceId: String, dirId: String = "", dirPath: String = "", displayName: String, maxDepth: Int = 4, lastScannedAt: Double = 0) {
+    init(id: String = "", sourceId: String, dirId: String = "", dirPath: String = "", displayName: String, maxDepth: Int = LibraryScanner.defaultMaxDepth, lastScannedAt: Double = 0) {
         self.id = id
         self.sourceId = sourceId
         self.dirId = dirId

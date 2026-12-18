@@ -51,11 +51,17 @@ enum QuarkParsing {
             let isDir = fileType == 0 || TingShuHTTP.toBool(raw["dir"])
             let size = TingShuHTTP.toInt64(raw["size"])
             let mtime = TingShuHTTP.toInt64(raw["updated_at"])
-            // 扩展名优先取文件名后缀；`format_type` 常见为 MIME（audio/mpeg），不能当后缀用
+            // 扩展名优先取文件名后缀；文件名无后缀时把 `format_type` 的 MIME 映射为扩展名
             var ext = extensionOf(name)
             if ext.isEmpty {
-                let rawExt = TingShuHTTP.toString(raw["format_type"]).lowercased()
-                if !rawExt.isEmpty && !rawExt.contains("/") { ext = rawExt }
+                let formatType = TingShuHTTP.toString(raw["format_type"])
+                let mimeExt = extensionFromMIME(formatType)
+                if !mimeExt.isEmpty {
+                    ext = mimeExt
+                } else {
+                    let rawExt = formatType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !rawExt.isEmpty && !rawExt.contains("/") && !rawExt.contains(";") { ext = rawExt }
+                }
             }
             items.append(MediaItem(id: fid, name: name, dir: isDir, path: "", size: size, mtime: mtime, ext: ext))
         }
@@ -137,9 +143,52 @@ enum QuarkParsing {
     }
 
     static func extensionOf(_ name: String) -> String {
-        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return "" }
-        let suffix = String(name[name.index(after: dot)...]).lowercased()
-        return suffix.count <= 5 ? suffix : ""
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.lastIndex(of: "."), dot != trimmed.startIndex else { return "" }
+        let suffix = String(trimmed[trimmed.index(after: dot)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !suffix.isEmpty, suffix.count <= 5,
+              !suffix.contains("/"), !suffix.contains("\\") else { return "" }
+        return suffix
+    }
+
+    /// 文件名缺后缀时，将 `format_type` 的 MIME（可带 `; codecs=` 参数）映射为扩展名。
+    static func extensionFromMIME(_ raw: String) -> String {
+        let type = raw.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: true).first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard !type.isEmpty else { return "" }
+        let map: [String: String] = [
+            "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mpeg3": "mp3", "audio/x-mpeg-3": "mp3",
+            "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/m4a": "m4a", "audio/x-m4b": "m4b",
+            "video/mp4": "mp4", "video/quicktime": "mov", "video/x-m4v": "m4v",
+            "audio/aac": "aac", "audio/aacp": "aac", "audio/x-aac": "aac",
+            "audio/flac": "flac", "audio/x-flac": "flac",
+            "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/vnd.wave": "wav",
+            "audio/ogg": "ogg", "audio/x-ogg": "ogg", "audio/x-vorbis+ogg": "ogg",
+            "application/ogg": "ogg", "audio/opus": "opus", "audio/x-speex": "spx",
+            "audio/webm": "weba", "video/webm": "webm",
+            "audio/x-ms-wma": "wma", "audio/x-wma": "wma", "audio/wma": "wma",
+            "video/x-ms-asf": "asf", "audio/x-ms-asf": "asf", "application/vnd.ms-asf": "asf",
+            "video/x-flv": "flv", "video/flv": "flv",
+            "audio/aiff": "aiff", "audio/x-aiff": "aiff", "audio/x-caf": "caf",
+            "audio/amr": "amr", "audio/x-amr": "amr", "audio/amrwb": "awb",
+            "audio/ac3": "ac3", "audio/eac3": "eac3",
+            "audio/x-matroska": "mka", "video/x-matroska": "mkv",
+            "video/x-msvideo": "avi", "video/avi": "avi", "video/msvideo": "avi",
+            "video/3gpp": "3gp", "audio/3gpp": "3gp", "video/3gpp2": "3g2", "audio/3gpp2": "3g2",
+            "video/mp2t": "ts", "video/mpeg": "mpg",
+            "audio/x-ape": "ape", "audio/x-wavpack": "wv", "audio/x-musepack": "mpc",
+            "audio/x-tta": "tta", "audio/x-dsf": "dsf", "audio/x-dff": "dff",
+            "audio/x-realaudio": "ra", "audio/x-pn-realaudio": "rm",
+            "application/vnd.rn-realmedia": "rm",
+            "audio/midi": "mid", "audio/x-midi": "mid", "audio/mid": "mid",
+            "audio/l16": "pcm", "audio/pcm": "pcm",
+            "audio/x-alac": "alac", "audio/alac": "alac"
+        ]
+        return map[type] ?? ""
     }
 
     private static func firstNonEmpty(_ values: String...) -> String {

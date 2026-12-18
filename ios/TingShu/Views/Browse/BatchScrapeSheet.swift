@@ -72,7 +72,7 @@ struct BatchScrapeSheet: View {
                 Text("批量刮削")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(p.text)
-                Text("\(targets.count) 个目录 · 百度百科候选名最多 4 个")
+                Text("\(targets.count) 个目录 · 多源有声书刮削（喜马拉雅 / 蜻蜓 FM / 微信读书 / 豆瓣 / 百度百科）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(p.text3)
             }
@@ -194,40 +194,30 @@ struct BatchScrapeSheet: View {
             var failCount = 0
             for target in targets {
                 states[target.id] = .scraping
-                let outcome = await env.resolver.scrapeAlbum(folderName: target.name)
-                save(target: target, outcome: outcome)
-                if outcome.failed {
+                let outcome = await env.library.scrapeAlbumTarget(
+                    sourceId: sourceId,
+                    sourceName: sourceName,
+                    targetId: target.id,
+                    targetName: target.name,
+                    targetPath: target.path
+                )
+                let found = outcome.map { o in
+                    !o.coverURL.isEmpty || o.title?.isEmpty == false || o.author?.isEmpty == false
+                        || o.narrator?.isEmpty == false || o.desc?.isEmpty == false
+                } ?? false
+                if !found {
                     failCount += 1
                     states[target.id] = .failed
                 } else {
                     okCount += 1
-                    states[target.id] = .ok(outcome.title.isEmpty ? target.name : outcome.title)
-                    if !outcome.cover.isEmpty {
-                        env.covers.load(coverURL: outcome.cover)
-                    }
+                    let foundTitle: String? = outcome?.title
+                    let title = foundTitle?.isEmpty == false ? (foundTitle ?? target.name) : target.name
+                    states[target.id] = .ok(title)
                 }
             }
             summary = "完成：成功 \(okCount) · 用原名 \(failCount)"
             running = false
         }
-    }
-
-    private func save(target: ScrapeTarget, outcome: MediaResolver.ScrapeOutcome) {
-        var record = store.albumMeta(srcId: sourceId, folderId: target.id)
-            ?? AlbumMeta(srcId: sourceId, srcName: sourceName, id: target.id, path: target.path, name: target.name)
-        let folderCover = record.coverFrom == "folder" && !record.cover.isEmpty
-        if !folderCover {
-            record.cover = outcome.cover
-            record.coverFrom = nil
-        }
-        record.title = outcome.title.isEmpty ? target.name : outcome.title
-        record.author = outcome.author
-        record.narrator = outcome.narrator
-        record.desc = outcome.desc
-        record.url = outcome.url
-        record.failed = outcome.failed
-        record.at = Date().timeIntervalSince1970 * 1000
-        store.setAlbumMeta(record, srcId: sourceId, folderId: target.id)
     }
 
     private func clearAndRescrape() {

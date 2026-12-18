@@ -48,7 +48,7 @@ final class UnsupportedFormatBackend: AudioBackend {
     }
 
     var message: String {
-        ".\(ext) 需要扩展解码器（二期 SFBAudioEngine）。可先用播放器转成 m4b/mp3。"
+        ".\(ext) 为非 iOS 原生格式，已识别入库，播放需后续扩展解码器（可先转码为 m4b/mp3）。"
     }
 
     func load(url: URL, startAt: Double, speed: Float, autoPlay: Bool) {

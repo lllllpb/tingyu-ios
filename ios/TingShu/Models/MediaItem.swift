@@ -1,14 +1,23 @@
 import Foundation
 
-/// 与 APK `AUDIO_EXT`（13 项）完全一致——不静默剔除任何格式。
+/// 常用音频与带音轨容器格式（全量保留，不静默剔除任何格式）。
 enum AudioExt {
     static let all: Set<String> = [
-        "mp3", "m4a", "m4b", "aac", "flac", "wav",
-        "ogg", "opus", "wma", "ape", "amr", "mp4", "mkv"
+        // 音频
+        "mp3", "m4a", "m4b", "m4r", "m4p", "aac", "flac", "wav", "aif", "aiff", "aifc",
+        "caf", "alac", "mp2", "mp1", "mpa", "ogg", "oga", "opus", "spx", "wma", "asf",
+        "ape", "wv", "mpc", "tta", "amr", "awb", "ac3", "eac3", "ec3", "dsf", "dff",
+        "ra", "rm", "rmvb", "mka", "weba", "pcm", "mid", "midi",
+        // 带音轨容器
+        "mp4", "m4v", "mov", "mkv", "flv", "f4a", "f4v", "webm", "avi", "3gp", "3g2",
+        "ts", "m2ts", "mpg", "mpeg"
     ]
 
-    /// AVFoundation 原生可播（一期直接播）。
-    static let native: Set<String> = ["mp3", "m4a", "m4b", "aac", "flac", "wav", "mp4"]
+    /// AVFoundation 原生可播（iOS 16+ 直接播）。
+    static let native: Set<String> = [
+        "mp3", "m4a", "m4b", "m4r", "aac", "flac", "wav", "aif", "aiff", "aifc", "caf",
+        "alac", "mp2", "mp1", "ac3", "eac3", "ec3", "amr", "mp4", "m4v", "mov", "3gp", "3g2"
+    ]
 
     static func isAudio(_ ext: String) -> Bool {
         all.contains(ext.lowercased())
@@ -41,7 +50,7 @@ struct MediaItem: Codable, Hashable, Identifiable {
         self.documentId = documentId
     }
 
-    /// 需要扩展解码器才能播（ogg(Vorbis) / opus / wma / ape / amr / mkv）。
+    /// 扩展格式：已识别入库但非 iOS 原生可播（ogg / opus / wma / ape / mkv 等，需后续扩展解码器）。
     var needsTranscode: Bool { !dir && AudioExt.isAudio(ext) && !AudioExt.isNativelyPlayable(ext) }
 }
 

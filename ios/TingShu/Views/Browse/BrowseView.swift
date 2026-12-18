@@ -61,6 +61,21 @@ struct BrowseView: View {
     private var currentName: String { currentCrumb.name }
     private var crumbSub: String { stack.map { $0.name }.joined(separator: " / ") }
 
+    /// 当前位于分卷/容器子目录时解析出的父书名（如 1-400 → 我的26岁女房客）；不越界取来源根名。
+    private var effectiveCurrentBookName: String {
+        let raw = currentName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard LibraryScanner.isVolumeOrContainerName(raw) else { return raw }
+        if stack.count >= 2 {
+            for i in stride(from: stack.count - 2, through: 1, by: -1) {
+                let cName = stack[i].name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cName.isEmpty, !LibraryScanner.isVolumeOrContainerName(cName),
+                      !LibraryScanner.isJunkDirectory(cName), !LibraryScanner.isAuxiliaryDirectoryName(cName) else { continue }
+                return cName
+            }
+        }
+        return LibraryScanner.effectiveBookName(folderName: raw, dirPath: currentCrumb.path)
+    }
+
     private var currentQueueItem: MediaItem? {
         guard player.queueIndex >= 0, player.queueIndex < player.queue.count else { return nil }
         return player.queue[player.queueIndex]
@@ -459,7 +474,7 @@ struct BrowseView: View {
         }
         let playable = MediaSorter.audioList(items)
         guard let idx = playable.firstIndex(where: { $0.id == item.id && $0.name == item.name }) else { return }
-        player.startQueue(items: playable, index: idx, startItemId: item.id, source: src, folder: currentName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
+        player.startQueue(items: playable, index: idx, startItemId: item.id, source: src, folder: effectiveCurrentBookName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
         router.openPlayer()
     }
 
@@ -474,7 +489,7 @@ struct BrowseView: View {
             env.toasts.show("这个目录里没有可播放的音频")
             return
         }
-        player.startQueue(items: playable, index: 0, source: src, folder: currentName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
+        player.startQueue(items: playable, index: 0, source: src, folder: effectiveCurrentBookName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
         router.openPlayer()
     }
 
@@ -530,8 +545,14 @@ struct BrowseView: View {
         }
         let cleanId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(dirId(for: item), sourceId: src.id))
         let path = LibraryScanner.childDirPath(parent: currentCrumb.path, childName: item.name)
-        env.library.importSingleBook(source: src, dirId: cleanId, dirPath: path, name: item.name)
-        env.toasts.show("正在将「\(item.name)」加入书架并刮削…")
+        // 夸克条目 path 常为空：用当前面包屑名补出可回溯的目录路径再取父书名
+        let logicalParent = currentCrumb.path.isEmpty ? currentCrumb.name : currentCrumb.path
+        let logicalPath = LibraryScanner.childDirPath(parent: logicalParent, childName: item.name)
+        let targetName = LibraryScanner.isVolumeOrContainerName(item.name)
+            ? LibraryScanner.effectiveBookName(folderName: item.name, dirPath: logicalPath)
+            : item.name
+        env.library.importSingleBook(source: src, dirId: cleanId, dirPath: path, name: targetName)
+        env.toasts.show("正在将「\(targetName)」加入书架并刮削…")
     }
 
     private func importCurrentAsSingleBook() {
@@ -542,7 +563,7 @@ struct BrowseView: View {
         let rawId = currentCrumb.id
         let cleanId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(rawId, sourceId: src.id))
         let isRootLevel = rawId.isEmpty || rawId == src.id || cleanId.isEmpty
-        let displayName = isRootLevel ? src.name : currentName
+        let displayName = isRootLevel ? src.name : effectiveCurrentBookName
         env.library.importSingleBook(source: src, dirId: cleanId, dirPath: currentCrumb.path, name: displayName)
         env.toasts.show("正在将「\(displayName)」加入书架并刮削…")
     }
@@ -652,15 +673,19 @@ struct BrowseView: View {
     }
 
     private func openScrape() {
-        let subfolders = MediaSorter.browseSort(items.filter { $0.dir })
-        if subfolders.isEmpty {
-            let metaId = currentCrumb.id.isEmpty ? seed.srcId : currentCrumb.id
-            scrapeTargets = [ScrapeTarget(id: metaId, name: currentName, path: currentCrumb.path)]
-        } else {
-            scrapeTargets = subfolders.map { item in
-                ScrapeTarget(id: dirId(for: item), name: item.name, path: item.path.isEmpty ? item.id : item.path)
-            }
+        let folders = MediaSorter.browseSort(items.filter { $0.dir }).map { item in
+            ScrapePlanFolder(id: dirId(for: item), name: item.name, path: item.path.isEmpty ? item.id : item.path)
         }
+        let crumbs = stack.map { ScrapePlanCrumb(id: $0.id, name: $0.name, path: $0.path) }
+        let planned = ScrapeTargetPlanner.plan(
+            sourceId: seed.srcId,
+            currentId: currentCrumb.id,
+            currentName: currentName,
+            currentPath: currentCrumb.path,
+            subfolders: folders,
+            breadcrumbs: crumbs
+        )
+        scrapeTargets = planned.map { ScrapeTarget(id: $0.id, name: $0.name, path: $0.path) }
         showScrape = true
     }
 }

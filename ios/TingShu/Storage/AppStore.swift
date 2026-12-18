@@ -226,7 +226,7 @@ final class AppStore: ObservableObject {
 
     /// 绑定书库目录；同一来源同一目录已绑定则复用原记录（不重复创建）。
     @discardableResult
-    func bindLibraryRoot(sourceId: String, dirId: String, dirPath: String, displayName: String, maxDepth: Int = 4) -> LibraryRoot {
+    func bindLibraryRoot(sourceId: String, dirId: String, dirPath: String, displayName: String, maxDepth: Int = LibraryScanner.defaultMaxDepth) -> LibraryRoot {
         var canonical = LibraryRoot.normalizedDirId(dirId)
         if canonical == sourceId { canonical = "" }
         if let idx = libraryRoots.firstIndex(where: { $0.sourceId == sourceId && LibraryRoot.normalizedDirId($0.dirId) == canonical }) {

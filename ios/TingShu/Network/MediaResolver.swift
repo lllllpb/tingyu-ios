@@ -59,27 +59,34 @@ final class MediaResolver: @unchecked Sendable {
     }
 
     /// 阶段 C：读取整本书的音频队列；分卷书按 volumeDirs 自然顺序合并各卷曲目（保留真实 MediaItem），
-    /// 每卷支持直接含音频或仅一层子目录。
+    /// 兼容父目录直属音频（试听/片头）与每卷向下 2 层子目录。
     func audioItems(forBook book: Book, source: Source) async throws -> [MediaItem] {
         if let volumes = book.volumeDirs, !volumes.isEmpty {
             var out: [MediaItem] = []
+            let parentDirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(book.dirId, sourceId: source.id))
+            let parentItems = try await listAll(source: source, dirId: parentDirId).items
+            out.append(contentsOf: MediaSorter.audioList(parentItems))
             for volume in volumes {
-                let items = try await listAll(source: source, dirId: volume.dirId).items
-                var audio = MediaSorter.audioList(items)
-                if audio.isEmpty {
-                    let subs = MediaSorter.browseSort(items.filter { $0.dir && !LibraryScanner.isJunkDirectory($0.name) })
-                    for sub in subs {
-                        let subItems = try await listAll(source: source, dirId: LibraryScanner.childDirId(sub)).items
-                        audio.append(contentsOf: MediaSorter.audioList(subItems))
-                    }
-                }
-                out.append(contentsOf: audio)
+                out.append(contentsOf: try await collectAudio(source: source, dirId: volume.dirId, depth: 2))
             }
             return out
         }
         let dirId = book.dirId == source.id ? "" : book.dirId
         let result = try await listAll(source: source, dirId: dirId)
         return MediaSorter.audioList(result.items)
+    }
+
+    /// 目录音频（当前层直属 + 向下至多 `depth` 层），镜像 LibraryScanner 分卷探测范围。
+    private func collectAudio(source: Source, dirId: String, depth: Int) async throws -> [MediaItem] {
+        let items = try await listAll(source: source, dirId: dirId).items
+        var out = MediaSorter.audioList(items)
+        guard depth > 0 else { return out }
+        let subs = MediaSorter.browseSort(items.filter { $0.dir && !LibraryScanner.isJunkDirectory($0.name) })
+        for sub in subs {
+            let nested = try await collectAudio(source: source, dirId: LibraryScanner.childDirId(sub), depth: depth - 1)
+            out.append(contentsOf: nested)
+        }
+        return out
     }
 
     func resolve(source: Source, item: MediaItem) async throws -> ResolvedMedia {
