@@ -849,20 +849,46 @@ final class AudioPlayerController: NSObject, ObservableObject {
         state
     }
 
+    /// 阶段 B：书库刮削只写 `store.books`，锁屏书名/封面优先取 Book（displayTitle/coverURL），再回退 AlbumMeta / 目录名。
+    private func nowPlayingBook() -> Book? {
+        guard let source = currentSource else { return nil }
+        var candidates = [currentDirId]
+        let trimmed = currentDirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == source.id {
+            candidates.append(source.id)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: source.id, dirId: candidate)) {
+                return book
+            }
+        }
+        return nil
+    }
+
     func updateNowPlaying() {
+        let book = nowPlayingBook()
+        let meta = currentSource.flatMap { store.albumMeta(srcId: $0.id, folderId: currentDirId) }
+        let bookTitle = book?.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let metaTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayTitle = !bookTitle.isEmpty ? bookTitle : (!metaTitle.isEmpty ? metaTitle : folderName)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: state.title.isEmpty ? "听书" : state.title,
-            MPMediaItemPropertyArtist: folderName.isEmpty ? "小小书房" : folderName,
-            MPMediaItemPropertyAlbumTitle: folderName.isEmpty ? "听书" : folderName,
+            MPMediaItemPropertyArtist: displayTitle.isEmpty ? "小小书房" : displayTitle,
+            MPMediaItemPropertyAlbumTitle: displayTitle.isEmpty ? "听书" : displayTitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: state.pos,
             MPMediaItemPropertyPlaybackDuration: state.dur,
             MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.speed : 0
         ]
-        if let source = currentSource,
-           let coverURL = store.albumMeta(srcId: source.id, folderId: currentDirId)?.cover,
-           !coverURL.isEmpty {
+        let bookCover = book?.coverURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let metaCover = meta?.cover.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let coverURL = !bookCover.isEmpty ? bookCover : metaCover
+        if !coverURL.isEmpty {
             let file = cache.coverFile(coverURL: coverURL)
-            if let image = UIImage(contentsOfFile: file.path) {
+            var image = UIImage(contentsOfFile: file.path)
+            if image == nil, let url = URL(string: coverURL), url.isFileURL {
+                image = UIImage(contentsOfFile: url.path)
+            }
+            if let image {
                 info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             }
         }

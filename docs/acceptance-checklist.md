@@ -151,4 +151,4 @@
 |---|---|---|
 | 同代错误去抖 + 解析失败统一走 `handleFailure`（不再被上一代 4s 去抖吞掉，重试阶梯可推进） | `Audio/AudioPlayerController.swift`、`Audio/RetryPolicy.swift` | `testErrorDebounceIsPerGeneration`（跨 generation 不去抖 / 同代 4s 内去抖） |
 | `streamFallback` 已发响应头后不再重复写 502；异常断连直接 `cancel()` | `Audio/LocalCacheProxy.swift` | `testProxyWireRangePassthroughAndCloseHeader` + 语法解析；真机待验 |
-| `AudioCacheSession` 注释同步「首 64 字节」；`CoverScraper` 专用无 Cookie 重定向会话；`HomeView.continueInfo` 优先读 `Book` 封面 | `Audio/AudioCacheSession.swift`、`Network/CoverScraper.swift`、`Views/Home/HomeView.swift` | `swift test` 52/0、`swiftc -parse` 51 文件 0 error；iOS 真机待验 |
+| `AudioCacheSession` 注释同步「首 64 字节」；`CoverScraper` 专用无 Cookie 重定向会话；`LibraryAppStoreTests.makeStore` 补 `@MainActor`；`HomeView.continueInfo` 与 `AudioPlayerController.updateNowPlaying` 优先读 `Book`（`displayTitle`/`coverURL`，file:// 直读兜底）再回退 `AlbumMeta` | `Audio/AudioCacheSession.swift`、`Network/CoverScraper.swift`、`Tests/LibraryAppStoreTests.swift`、`Views/Home/HomeView.swift`、`Audio/AudioPlayerController.swift` | `swift test` 52/0、`swiftc -parse` 51 文件 0 error；iOS 真机待验 |
