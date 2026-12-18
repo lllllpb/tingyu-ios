@@ -1,0 +1,11 @@
+# Original APK and binary dumps (local reference only)
+raw/
+extracted/
+
+# Xcode / build artifacts
+ios/build/
+ios/Payload/
+ios/*.xcodeproj/
+ios/*.ipa
+*.xcuserstate
+.DS_Store

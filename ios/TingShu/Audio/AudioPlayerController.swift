@@ -1,0 +1,861 @@
+import Foundation
+import AVFoundation
+import MediaPlayer
+import UIKit
+import Combine
+
+/// 播放控制器：AVPlayer 后端 + 本地代理 + 队列/进度/片头片尾/重试/睡眠/锁屏 全部行为不变量。
+@MainActor
+final class AudioPlayerController: NSObject, ObservableObject {
+
+    @Published private(set) var state = PlayerState()
+    @Published private(set) var isBuffering = false
+    @Published private(set) var currentSource: Source?
+    @Published private(set) var queue: [MediaItem] = []
+    @Published private(set) var queueIndex: Int = -1
+    @Published private(set) var folderName: String = ""
+    @Published private(set) var currentDirId: String = ""
+    @Published private(set) var currentDirPath: String = ""
+    @Published private(set) var lastErrorMessage: String?
+
+    /// 事件流（供 UI 弹出 toast / 刷新）：started / ended / outro / track / slept / error / needresume
+    var onEvent: ((String, [String: Any]) -> Void)?
+
+    private let store: AppStore
+    private let resolver: MediaResolver
+    private let proxy: LocalCacheProxy
+    private let cache: AudioCacheManager
+    private let log: DiagnosticLog
+    let sleepTimer: SleepTimerController
+
+    private var backend: AudioBackend?
+    private var backendToken = UUID()
+    private var currentItem: MediaItem?
+    private var currentResolved: ResolvedMedia?
+    private var currentLocalURL: URL?
+
+    private var retryState = RetryState()
+    private var retryTask: Task<Void, Never>?
+    private var outroArmed = false
+    private var userPaused = false
+    private var pausedBySystem = false
+    private var pauseStartedAt: Date?
+    private var playGeneration = 0
+    private var lastErrorAt: Date = .distantPast
+    private var lastProgressWrite: Date = .distantPast
+    private var speed: Float = 1
+    private var sleepFadeActive = false
+    private var remoteConfigured = false
+    private var audioSessionConfigured = false
+    private var audioObservers: [NSObjectProtocol] = []
+    /// 本地文件夹 security-scoped 访问：播放期间持有，切歌 / stop 时释放（M1.1）
+    private var localScopedURL: URL?
+    private var localScopedActive = false
+    /// 锁屏切集 / 重试时「解析 + 起播准备」的后台任务保活（M2.3）
+    private var resolveBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var resolveBgGeneration = 0
+    /// 播放时自动补封面已尝试的专辑（srcId|dirId 去重，M2.3）
+    private var coverScrapeAttempted: Set<String> = []
+    /// 静默刮削得到封面后通知封面加载器缓存（由 AppEnvironment 注入）
+    var onCoverScraped: (@MainActor (String) -> Void)?
+
+    init(store: AppStore, resolver: MediaResolver, proxy: LocalCacheProxy, cache: AudioCacheManager, log: DiagnosticLog, sleepTimer: SleepTimerController) {
+        self.store = store
+        self.resolver = resolver
+        self.proxy = proxy
+        self.cache = cache
+        self.log = log
+        self.sleepTimer = sleepTimer
+        super.init()
+        self.speed = Float(max(0.5, min(3.0, store.settings.speed)))
+        self.state.speed = Double(self.speed)
+        sleepTimer.onTick = { [weak self] remaining, fadeSeconds in
+            Task { @MainActor in
+                self?.applySleepFade(remaining: remaining, fadeSeconds: fadeSeconds)
+            }
+        }
+        sleepTimer.onExpire = { [weak self] in
+            Task { @MainActor in
+                self?.handleSleepExpired()
+            }
+        }
+    }
+
+    deinit {
+        // 兜底释放本地文件夹 security-scoped 访问（正常路径在 stop()/playIndex() 释放）
+        if localScopedActive { localScopedURL?.stopAccessingSecurityScopedResource() }
+    }
+
+    // MARK: - 音频会话 / 远程控制
+
+    func configureAudioSession() {
+        // 通知只注册一次（切多次专辑不会叠加回调），且统一投递到主队列（M1.1）
+        if !audioSessionConfigured {
+            audioSessionConfigured = true
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .spokenAudio, options: [])
+            } catch {
+                log.append("音频会话配置失败: \(error.localizedDescription)")
+            }
+            let center = NotificationCenter.default
+            audioObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                Task { @MainActor in self?.handleInterruption(note) }
+            })
+            audioObservers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                Task { @MainActor in self?.handleRouteChange(note) }
+            })
+        }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            log.append("音频会话激活失败: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 本地文件夹 security-scoped 访问（M1.1）
+
+    private func beginLocalAccess(source: Source) {
+        guard let bookmark = source.bookmark, let resolved = LocalFolderClient.resolveBookmark(bookmark) else { return }
+        let url = resolved.url
+        let started = url.startAccessingSecurityScopedResource()
+        endLocalAccess()
+        localScopedURL = url
+        localScopedActive = started
+        if resolved.stale, let fresh = LocalFolderClient.makeBookmark(for: url) {
+            var updated = source
+            updated.bookmark = fresh
+            store.updateSource(updated)
+        }
+    }
+
+    private func endLocalAccess() {
+        if localScopedActive { localScopedURL?.stopAccessingSecurityScopedResource() }
+        localScopedURL = nil
+        localScopedActive = false
+    }
+
+    func setupRemoteCommands() {
+        guard !remoteConfigured else { return }
+        remoteConfigured = true
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.resume() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.next() }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previous() }
+            return .success
+        }
+        center.skipForwardCommand.isEnabled = true
+        center.skipBackwardCommand.isEnabled = true
+        center.skipForwardCommand.preferredIntervals = [NSNumber(value: store.settings.stepForward)]
+        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: store.settings.stepBack)]
+        center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 30
+            Task { @MainActor in self?.skip(by: interval) }
+            return .success
+        }
+        center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor in self?.skip(by: -interval) }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            Task { @MainActor in self?.seek(to: positionEvent.positionTime) }
+            return .success
+        }
+    }
+
+    func refreshRemoteSkipIntervals() {
+        let center = MPRemoteCommandCenter.shared()
+        center.skipForwardCommand.preferredIntervals = [NSNumber(value: store.settings.stepForward)]
+        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: store.settings.stepBack)]
+    }
+
+    // MARK: - 播放队列
+
+    /// 开始播放某个目录内的音频队列（队列 = 当前目录全部音频，与搜索无关）。
+    /// 下标以传入的 `items` 为准；`startItemId` 存在时优先按 id 定位（乱序/混杂目录/封面图也播不错集）。
+    func startQueue(items: [MediaItem], index: Int, startItemId: String? = nil, source: Source, folder: String, dirId: String, dirPath: String) {
+        guard let resolved = MediaSorter.queueStart(items: items, index: index, startItemId: startItemId) else { return }
+        let playable = resolved.queue
+        let startIndex = resolved.start
+        configureAudioSession()
+        setupRemoteCommands()
+        queue = playable
+        currentSource = source
+        folderName = folder
+        currentDirId = dirId.isEmpty ? source.id : dirId
+        currentDirPath = dirPath
+        playIndex(startIndex)
+        persistQueueSnapshot()
+    }
+
+    /// `seekTo`：书签回跳等场景直接指定起播位置（跳过续听判定）。
+    func playIndex(_ index: Int, forceIntro: Bool = false, seekTo: Double? = nil) {
+        guard index >= 0, index < queue.count, let source = currentSource else { return }
+        flushProgress()
+        endLocalAccess()
+        queueIndex = index
+        let item = queue[index]
+        currentItem = item
+
+        retryTask?.cancel()
+        retryTask = nil
+        retryState = RetryState()
+        playGeneration += 1
+        let generation = playGeneration
+
+        let ab = store.abConfig(srcId: source.id, folder: folderName)
+        let saved = store.progress(srcId: source.id, itemId: item.id)
+        var startPos = PlaybackPolicy.startPosition(
+            forceIntro: forceIntro,
+            savedT: saved?.t ?? 0,
+            savedD: saved?.d ?? 0,
+            finished: saved?.finished ?? false,
+            intro: ab.intro
+        )
+        if let seekTo { startPos = max(0, seekTo) }
+
+        state.title = item.name
+        state.sub = folderName
+        state.speed = Double(speed)
+        state.outro = ab.outro
+        state.err = ""
+        state.ready = false
+        state.playing = false
+        state.pos = startPos
+        state.dur = 0
+        state.buf = 0
+        state.prep = true
+        isBuffering = true
+        lastErrorMessage = nil
+        outroArmed = false
+        userPaused = false
+        pauseStartedAt = nil
+
+        log.append("playIndex \(index + 1)/\(queue.count): \(item.name) start=\(String(format: "%.1f", startPos))s")
+
+        if item.needsTranscode {
+            let message = ".\(item.ext) 需要扩展解码器（二期 SFBAudioEngine），可先转码为 m4b/mp3"
+            state.err = message
+            lastErrorMessage = message
+            state.prep = false
+            isBuffering = false
+            log.append("不支持的原生格式 ext=\(item.ext): \(item.name)")
+            onEvent?("error", ["msg": message])
+            return
+        }
+
+        persistQueueSnapshot()
+        store.addRecent(item: item, srcId: source.id, srcName: source.name, folder: folderName, dirId: currentDirId, dirPath: currentDirPath)
+        // APK ensureCover：未刮过的专辑在播放时静默补一次封面，不阻塞起播
+        ensureCoverIfNeeded(source: source)
+
+        Task { [weak self] in
+            await self?.resolveAndPlay(item: item, source: source, startPos: startPos, generation: generation)
+        }
+    }
+
+    private func resolveAndPlay(item: MediaItem, source: Source, startPos: Double, generation: Int) async {
+        beginResolveBackgroundTask(generation: generation)
+        defer { endResolveBackgroundTask(for: generation) }
+        do {
+            let resolved = try await resolver.resolve(source: source, item: item)
+            guard generation == playGeneration else { return }
+            currentResolved = resolved
+
+            let playbackURL: URL
+            if resolved.isLocal {
+                // 真机：iCloud Drive / 外部目录必须先开启 security-scoped 访问，并持有到切歌 / stop()
+                if source.type == .local {
+                    beginLocalAccess(source: source)
+                }
+                playbackURL = URL(fileURLWithPath: item.path)
+            } else {
+                let ref = makeResolveRef(source: source, item: item)
+                let registration = try proxy.register(
+                    url: resolved.url,
+                    headers: resolved.headers,
+                    title: item.name,
+                    sub: folderName,
+                    ext: item.ext,
+                    ref: ref
+                )
+                guard let url = URL(string: registration.url) else {
+                    throw CacheSessionError.noData
+                }
+                playbackURL = url
+            }
+            currentLocalURL = playbackURL
+            guard generation == playGeneration else { return }
+            loadBackend(item: item, url: playbackURL, startPos: startPos, generation: generation)
+        } catch {
+            guard generation == playGeneration else { return }
+            let message = error.localizedDescription
+            isBuffering = false
+            state.err = message
+            lastErrorMessage = message
+            state.prep = false
+            log.append("resolve 失败: \(message)")
+            onEvent?("error", ["msg": message])
+        }
+    }
+
+    // MARK: - 后台解析保活 / 静默补封面（M2.3）
+
+    /// 锁屏下自动切集 / 重试时用后台任务护航网络解析与起播准备；正常结束、异常/取消或系统过期回调都成对收尾。
+    private func beginResolveBackgroundTask(generation: Int) {
+        endResolveBackgroundTask()
+        resolveBgGeneration = generation
+        resolveBgTask = UIApplication.shared.beginBackgroundTask(withName: "tingshu.resolve") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.resolveBgGeneration == generation else { return }
+                self.endResolveBackgroundTask()
+            }
+        }
+    }
+
+    private func endResolveBackgroundTask(for generation: Int? = nil) {
+        if let generation, resolveBgGeneration != generation { return }
+        guard resolveBgTask != .invalid else { return }
+        let id = resolveBgTask
+        resolveBgTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    /// 对应 APK `ensureCover`：当前专辑无刮削记录且标题非空时静默刮一次；拿到封面才写记录（不覆盖已有记录）。
+    private func ensureCoverIfNeeded(source: Source) {
+        guard !folderName.isEmpty else { return }
+        let folderKey = currentDirId.isEmpty ? source.id : currentDirId
+        guard store.albumMeta(srcId: source.id, folderId: folderKey) == nil else { return }
+        let attemptKey = "\(source.id)|\(folderKey)"
+        guard !coverScrapeAttempted.contains(attemptKey) else { return }
+        coverScrapeAttempted.insert(attemptKey)
+        let folder = folderName
+        let srcName = source.name
+        let path = currentDirPath
+        let srcId = source.id
+        Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.resolver.scrapeAlbum(folderName: folder)
+            guard !outcome.cover.isEmpty else { return }
+            // 异步期间可能已被手动刮削 / 批量刮削写入：已有记录则不覆盖
+            guard self.store.albumMeta(srcId: srcId, folderId: folderKey) == nil else { return }
+            var record = AlbumMeta(srcId: srcId, srcName: srcName, id: folderKey, path: path, name: folder)
+            record.title = outcome.title.isEmpty ? folder : outcome.title
+            record.author = outcome.author
+            record.narrator = outcome.narrator
+            record.desc = outcome.desc
+            record.cover = outcome.cover
+            record.url = outcome.url
+            record.at = Date().timeIntervalSince1970 * 1000
+            self.store.setAlbumMeta(record, srcId: srcId, folderId: folderKey)
+            self.onCoverScraped?(outcome.cover)
+            self.updateNowPlaying()
+        }
+    }
+
+    private func makeResolveRef(source: Source, item: MediaItem) -> ResolveRef {
+        switch source.type {
+        case .quark:
+            return .quark(fid: item.id, cookie: source.cookie ?? "")
+        case .webdav:
+            let base = Source.normalizeWebDAVBase(source.base ?? "")
+            return .webdav(base: base, user: source.user ?? "", pass: source.pass ?? "", path: item.path.isEmpty ? item.id : item.path)
+        case .local:
+            return ResolveRef.none
+        }
+    }
+
+    private func loadBackend(item: MediaItem, url: URL, startPos: Double, generation: Int) {
+        let token = UUID()
+        backendToken = token
+        backend?.stop()
+
+        let b = AudioBackendFactory.make(ext: item.ext)
+        b.onReady = { [weak self] in
+            Task { @MainActor in self?.handleReady(token: token, generation: generation) }
+        }
+        b.onEnded = { [weak self] in
+            Task { @MainActor in self?.handleEnded(token: token, generation: generation) }
+        }
+        b.onError = { [weak self] message in
+            Task { @MainActor in self?.handleError(message, token: token, generation: generation) }
+        }
+        b.onTimeUpdate = { [weak self] pos, dur in
+            Task { @MainActor in self?.handleTimeUpdate(pos: pos, dur: dur, token: token) }
+        }
+        backend = b
+        b.load(url: url, startAt: startPos, speed: speed, autoPlay: !userPaused)
+        state.ready = false
+        state.prep = true
+    }
+
+    // MARK: - 后端回调
+
+    private func handleReady(token: UUID, generation: Int) {
+        guard token == backendToken, generation == playGeneration, let backend else { return }
+        state.ready = true
+        state.prep = false
+        isBuffering = false
+        if backend.duration > 0 {
+            state.dur = backend.duration
+        }
+        if state.dur > 0 {
+            outroArmed = PlaybackPolicy.outroArmed(startPos: state.pos, duration: state.dur, outro: state.outro)
+        } else {
+            outroArmed = state.outro > 0
+        }
+        log.append("ready dur=\(String(format: "%.1f", state.dur))s outro=\(state.outro)s armed=\(outroArmed)")
+        if !outroArmed && state.outro > 0 {
+            log.append("outro 本次不启用（起播位置 \(String(format: "%.1f", state.pos))s 已在片尾区间内）")
+        }
+        state.playing = backend.isPlaying
+        updateNowPlaying()
+        onEvent?("started", ["dur": state.dur])
+        // M1.1：预取移到 ready 之后，避免与当前集首播抢带宽
+        preloadNext()
+    }
+
+    private func handleTimeUpdate(pos: Double, dur: Double, token: UUID) {
+        guard token == backendToken else { return }
+        state.pos = pos
+        if dur > 0 { state.dur = dur }
+        if let backend {
+            state.playing = backend.isPlaying
+            state.buf = Int64(backend.bufferedSeconds * 1000)
+        }
+        // 片尾监测与 1s 进度落盘由 AVPlayer 的 periodic time observer 驱动（后台音频时钟继续走，不依赖主线程 Timer）
+        if outroArmed, PlaybackPolicy.outroReached(pos: pos, duration: state.dur, outro: state.outro) {
+            handleOutro()
+            return
+        }
+        if Date().timeIntervalSince(lastProgressWrite) >= 1.0 {
+            lastProgressWrite = Date()
+            persistProgress(t: pos, d: state.dur)
+            updateNowPlaying()
+        }
+    }
+
+    private func handleEnded(token: UUID, generation: Int) {
+        guard token == backendToken, generation == playGeneration else { return }
+        log.append("ended: \(currentItem?.name ?? "")")
+        if let item = currentItem, let source = currentSource {
+            store.markFinished(srcId: source.id, itemId: item.id, duration: state.dur)
+        }
+        state.playing = false
+        if sleepTimer.stopAfterEpisode {
+            sleepTimer.episodeFinished()
+            return
+        }
+        onEvent?("ended", [:])
+        next(automatic: true)
+    }
+
+    private func handleError(_ message: String, token: UUID, generation: Int) {
+        guard token == backendToken else { return }
+        guard generation == playGeneration else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastErrorAt) < 4 {
+            log.append("错误去抖忽略: \(message)")
+            return
+        }
+        lastErrorAt = now
+        state.err = message
+        lastErrorMessage = message
+        isBuffering = false
+        log.append("播放错误: \(message)")
+        onEvent?("error", ["msg": message])
+
+        retryTask?.cancel()
+        let isLocal = currentSource?.type == .local
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(RetryPolicy.observeDelay * 1_000_000_000))
+            guard !Task.isCancelled, let self, generation == self.playGeneration else { return }
+            let playing = self.backend?.isPlaying ?? false
+            let decision = RetryPolicy.decide(state: &self.retryState, isPlaying: playing, isLocalSource: isLocal)
+            self.applyRetryDecision(decision, isLocal: isLocal)
+        }
+    }
+
+    private func applyRetryDecision(_ decision: RetryDecision, isLocal: Bool) {
+        switch decision {
+        case .observe:
+            return
+        case .replay:
+            log.append("重试：原地重播 (attempts=\(retryState.attempts))")
+            replay()
+        case .reresolve:
+            log.append("重试：重新解析地址 (attempts=\(retryState.attempts))")
+            restartFromResolve()
+        case .useProxy:
+            log.append("重试：重新解析并走本地代理 (attempts=\(retryState.attempts))")
+            if let item = currentItem {
+                proxy.resetSession(title: item.name, sub: folderName)
+            }
+            restartFromResolve()
+        case .giveUp:
+            let message = isLocal ? "这一集一直播不了，换一集或稍后再试" : "这一集一直播不了（已重试 \(retryState.attempts) 次）"
+            state.err = message
+            lastErrorMessage = message
+            state.playing = false
+            log.append("放弃重试: \(message)")
+            onEvent?("error", ["msg": message])
+        }
+    }
+
+    private func handleOutro() {
+        outroArmed = false
+        log.append("片尾触发 pos=\(String(format: "%.1f", state.pos))s outro=\(state.outro)s")
+        if let item = currentItem, let source = currentSource {
+            store.markFinished(srcId: source.id, itemId: item.id, duration: state.dur)
+        }
+        backend?.pause()
+        state.playing = false
+        onEvent?("outro", ["sec": state.outro])
+        if sleepTimer.stopAfterEpisode {
+            sleepTimer.episodeFinished()
+            return
+        }
+        next(automatic: true)
+    }
+
+    // MARK: - 播放控制
+
+    func togglePlayPause() {
+        if backend == nil {
+            playIndex(queueIndex)
+            return
+        }
+        if backend?.isPlaying == true {
+            pause()
+        } else {
+            resume()
+        }
+    }
+
+    func pause() {
+        userPaused = true
+        pauseStartedAt = Date()
+        backend?.pause()
+        state.playing = false
+        log.append("pause pos=\(String(format: "%.1f", state.pos))s")
+        flushProgress()
+        updateNowPlaying()
+    }
+
+    func resume() {
+        guard let backend else { return }
+        let pausedFor = pauseStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let target = PlaybackPolicy.resumePosition(pos: backend.currentTime, pausedFor: pausedFor)
+        userPaused = false
+        pauseStartedAt = nil
+        if target < backend.currentTime - 0.01 {
+            backend.seek(to: target)
+            state.pos = target
+            log.append("恢复播放回退 2s → \(String(format: "%.1f", target))s")
+        }
+        backend.play()
+        state.playing = true
+        updateNowPlaying()
+    }
+
+    func replay() {
+        guard let backend else { return }
+        let pos = state.pos
+        backend.seek(to: pos)
+        backend.play()
+        state.playing = true
+        userPaused = false
+        pauseStartedAt = nil
+        updateNowPlaying()
+    }
+
+    private func restartFromResolve() {
+        guard let item = currentItem, let source = currentSource else { return }
+        // 重试必须绕过 8 分钟解析缓存，拿新直链
+        if source.type == .quark { resolver.quark.invalidate(fid: item.id) }
+        let pos = state.pos
+        playGeneration += 1
+        let generation = playGeneration
+        backend?.stop()
+        backend = nil
+        isBuffering = true
+        Task { [weak self] in
+            await self?.resolveAndPlay(item: item, source: source, startPos: pos, generation: generation)
+        }
+    }
+
+    func seek(to seconds: Double) {
+        let maxDuration = state.dur > 0 ? state.dur : seconds
+        let clamped = max(0, min(seconds, max(0, maxDuration)))
+        backend?.seek(to: clamped)
+        state.pos = clamped
+        persistProgress(t: clamped, d: state.dur)
+        updateNowPlaying()
+    }
+
+    /// 药丸按钮 / 锁屏跳转：默认步长来自设置（-15s / +30s）。
+    func skip(by delta: Double) {
+        seek(to: state.pos + delta)
+    }
+
+    func skipForward() {
+        skip(by: store.settings.stepForward)
+    }
+
+    func skipBackward() {
+        skip(by: -store.settings.stepBack)
+    }
+
+    /// 上一集：pos > 5s 先回本集开头，否则切上一集。
+    func previous() {
+        let pos = backend?.currentTime ?? state.pos
+        if PlaybackPolicy.prevPosition(pos: pos) != nil {
+            seek(to: 0)
+            return
+        }
+        if queueIndex > 0 {
+            playIndex(queueIndex - 1)
+        }
+    }
+
+    func next(automatic: Bool = false) {
+        // 单集循环只对自动续播生效；用户手动点「下一集」正常切下一集（M1.1）
+        let action = PlaybackPolicy.nextAction(queueIndex: queueIndex, queueCount: queue.count, loop: store.settings.loop, automatic: automatic)
+        switch action {
+        case .play(let index):
+            playIndex(index)
+        case .stop:
+            stop()
+        case .none:
+            break
+        }
+    }
+
+    func stop() {
+        backend?.stop()
+        backend = nil
+        endLocalAccess()
+        state.playing = false
+        state.ready = false
+        state.prep = false
+        isBuffering = false
+        flushProgress()
+        log.append("stop")
+    }
+
+    func setSpeed(_ newSpeed: Double) {
+        let clamped = Float(max(0.8, min(3.0, newSpeed)))
+        speed = clamped
+        state.speed = Double(clamped)
+        backend?.setSpeed(clamped)
+        store.updateSettings { $0.speed = Double(clamped) }
+        updateNowPlaying()
+    }
+
+    func cycleSpeed() {
+        let list = PlayerSettings.speeds
+        let current = Double(speed)
+        let idx = list.firstIndex(where: { abs($0 - current) < 0.01 }) ?? 0
+        let next = list[(idx + 1) % list.count]
+        setSpeed(next)
+    }
+
+    func toggleLoop() {
+        store.updateSettings { settings in
+            settings.loop = settings.loop == .one ? .list : .one
+        }
+        log.append("循环模式: \(store.settings.loop.rawValue)")
+    }
+
+    /// 保存片头片尾后立刻从片头重播当前集（不变量 3）。
+    func updateABAndReplay(intro: Double, outro: Double) {
+        guard let source = currentSource else { return }
+        store.setAB(srcId: source.id, folder: folderName, config: ABConfig(intro: intro, outro: outro))
+        let cfg = store.abConfig(srcId: source.id, folder: folderName)
+        state.outro = cfg.outro
+        log.append("片头片尾已保存 intro=\(Int(cfg.intro))s outro=\(Int(cfg.outro))s，从片头重播")
+        guard currentItem != nil else { return }
+        playIndex(queueIndex, forceIntro: true)
+    }
+
+    /// 便利重载：直接传 ABConfig。
+    func updateABAndReplay(_ config: ABConfig) {
+        updateABAndReplay(intro: config.intro, outro: config.outro)
+    }
+
+    /// 「跳到末尾 60 秒」（验证片尾检测）。
+    func jumpToNearEnd() {
+        guard state.dur > 0 else { return }
+        seek(to: max(0, state.dur - 60))
+    }
+
+    // MARK: - 预取
+
+    private func preloadNext() {
+        guard let source = currentSource, source.type != .local else { return }
+        let nextIndex = queueIndex + 1
+        guard nextIndex < queue.count else { return }
+        let nextItem = queue[nextIndex]
+        if nextItem.needsTranscode { return }
+        Task { [weak self] in
+            guard let self else { return }
+            guard let resolved = try? await self.resolver.resolve(source: source, item: nextItem) else { return }
+            await self.proxy.prefetch(url: resolved.url, headers: resolved.headers)
+            await self.proxy.warm(
+                title: nextItem.name,
+                sub: self.folderName,
+                url: resolved.url,
+                headers: resolved.headers,
+                ext: nextItem.ext,
+                ref: self.makeResolveRef(source: source, item: nextItem)
+            )
+        }
+    }
+
+    // MARK: - 睡眠
+
+    func applySleepTimer(minutes: Double) {
+        if minutes < 0 {
+            sleepTimer.scheduleStopAfterEpisode()
+        } else {
+            sleepTimer.schedule(minutes: minutes)
+        }
+        log.append(minutes < 0 ? "睡眠：播完本集停止" : "睡眠：\(Int(minutes)) 分钟")
+    }
+
+    func extendSleep() {
+        sleepTimer.extend(minutes: 10)
+        log.append("睡眠延长 10 分钟")
+    }
+
+    func cancelSleepTimer() {
+        sleepTimer.cancel()
+        backend?.setVolume(1)
+        sleepFadeActive = false
+    }
+
+    private func applySleepFade(remaining: TimeInterval, fadeSeconds: Double) {
+        guard sleepTimer.isActive, !sleepTimer.stopAfterEpisode, fadeSeconds > 0 else {
+            if sleepFadeActive {
+                backend?.setVolume(1)
+                sleepFadeActive = false
+            }
+            return
+        }
+        let volume = PlaybackPolicy.fadeVolume(remaining: remaining, fadeSeconds: fadeSeconds)
+        backend?.setVolume(volume)
+        sleepFadeActive = volume < 1
+    }
+
+    private func handleSleepExpired() {
+        backend?.setVolume(1)
+        sleepFadeActive = false
+        backend?.pause()
+        state.playing = false
+        log.append("睡眠定时到期，已暂停")
+        flushProgress()
+        onEvent?("slept", [:])
+    }
+
+    // MARK: - 进度 / 队列快照 / 锁屏
+
+    private func persistProgress(t: Double, d: Double) {
+        guard let item = currentItem, let source = currentSource else { return }
+        store.setProgress(srcId: source.id, itemId: item.id, t: t, d: d, title: item.name, folder: folderName)
+    }
+
+    public func flushProgress() {
+        guard let item = currentItem, let source = currentSource, state.ready || state.pos > 0 else { return }
+        let pos = backend?.currentTime ?? state.pos
+        store.setProgress(srcId: source.id, itemId: item.id, t: pos, d: state.dur, title: item.name, folder: folderName)
+    }
+
+    public func persistQueueSnapshot() {
+        guard let source = currentSource, !queue.isEmpty else { return }
+        let snapshot = QueueSnapshot(
+            srcId: source.id,
+            folder: folderName,
+            idx: queueIndex,
+            dirId: currentDirId,
+            dirPath: currentDirPath,
+            items: queue
+        )
+        store.saveQueue(snapshot)
+    }
+
+    func stateSnapshot() -> PlayerState {
+        state
+    }
+
+    func updateNowPlaying() {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: state.title.isEmpty ? "听书" : state.title,
+            MPMediaItemPropertyArtist: folderName.isEmpty ? "小小书房" : folderName,
+            MPMediaItemPropertyAlbumTitle: folderName.isEmpty ? "听书" : folderName,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: state.pos,
+            MPMediaItemPropertyPlaybackDuration: state.dur,
+            MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.speed : 0
+        ]
+        if let source = currentSource,
+           let coverURL = store.albumMeta(srcId: source.id, folderId: currentDirId)?.cover,
+           !coverURL.isEmpty {
+            let file = cache.coverFile(coverURL: coverURL)
+            if let image = UIImage(contentsOfFile: file.path) {
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - 系统通知
+
+    private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .began {
+            if state.playing && !userPaused {
+                pausedBySystem = true
+                backend?.pause()
+                state.playing = false
+                log.append("系统打断，自动暂停")
+            }
+        } else if type == .ended {
+            let optionsRaw = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            if pausedBySystem && !userPaused && options.contains(.shouldResume) {
+                pausedBySystem = false
+                backend?.play()
+                state.playing = true
+                log.append("系统打断结束，自动恢复")
+            }
+        }
+    }
+
+    private func handleRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        if reason == .oldDeviceUnavailable {
+            log.append("耳机拔出，暂停")
+            pause()
+        }
+    }
+}

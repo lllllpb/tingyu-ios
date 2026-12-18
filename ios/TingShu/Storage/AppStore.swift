@@ -1,0 +1,312 @@
+import Foundation
+import Combine
+
+/// 全局状态层：负责 Application Support 原子 JSON 持久化 + UserDefaults 进度镜像。
+/// 所有业务写入都在 MainActor 上完成（SwiftUI 直接绑定），保证「进度双写」。
+@MainActor
+final class AppStore: ObservableObject {
+
+    private let persistence: PersistenceStore
+    private let keychain: KeychainHelper
+
+    @Published private(set) var sources: [Source] = []
+    @Published private(set) var pos: [String: ProgressEntry] = [:]
+    @Published private(set) var recent: [RecentEntry] = []
+    @Published private(set) var settings: PlayerSettings = PlayerSettings()
+    @Published private(set) var ab: [String: ABConfig] = [:]
+    @Published private(set) var meta: [String: AlbumMeta] = [:]
+    @Published private(set) var queue: QueueSnapshot?
+    @Published private(set) var bookmarks: [Bookmark] = []
+
+    init(persistence: PersistenceStore, keychain: KeychainHelper) {
+        self.persistence = persistence
+        self.keychain = keychain
+        reload()
+    }
+
+    func reload() {
+        sources = persistence.load([Source].self, from: PersistenceStore.Name.sources) ?? []
+        pos = persistence.load([String: ProgressEntry].self, from: PersistenceStore.Name.pos) ?? [:]
+        recent = persistence.load([RecentEntry].self, from: PersistenceStore.Name.recent) ?? []
+        settings = persistence.load(PlayerSettings.self, from: PersistenceStore.Name.settings) ?? PlayerSettings()
+        ab = persistence.load([String: ABConfig].self, from: PersistenceStore.Name.ab) ?? [:]
+        meta = persistence.load([String: AlbumMeta].self, from: PersistenceStore.Name.meta) ?? [:]
+        queue = persistence.load(QueueSnapshot.self, from: PersistenceStore.Name.queue)
+        bookmarks = persistence.load([Bookmark].self, from: PersistenceStore.Name.bookmarks) ?? []
+        // Cookie 双写兜底：JSON 缺字段时从 Keychain 读回
+        for i in sources.indices where sources[i].type == .quark && (sources[i].cookie ?? "").isEmpty {
+            if let c = keychain.quarkCookie(sourceId: sources[i].id) {
+                sources[i].cookie = c
+            }
+        }
+    }
+
+    private func persistSources() { persistence.save(sources, to: PersistenceStore.Name.sources) }
+    private func persistPos() { persistence.save(pos, to: PersistenceStore.Name.pos) }
+
+    // MARK: - 来源
+
+    func source(id: String) -> Source? {
+        sources.first { $0.id == id }
+    }
+
+    func addSource(_ source: Source) {
+        var s = source
+        if s.id.isEmpty { s.id = Source.newId() }
+        sources.removeAll { $0.id == s.id }
+        sources.append(s)
+        if s.type == .quark, let c = s.cookie, !c.isEmpty {
+            _ = keychain.setQuarkCookie(c, sourceId: s.id)
+        }
+        persistSources()
+    }
+
+    func updateSource(_ source: Source) {
+        guard let idx = sources.firstIndex(where: { $0.id == source.id }) else { return }
+        sources[idx] = source
+        if source.type == .quark, let c = source.cookie, !c.isEmpty {
+            _ = keychain.setQuarkCookie(c, sourceId: source.id)
+        }
+        persistSources()
+    }
+
+    /// 删除来源时连带清理该来源的刮削记录（app.js:565）。
+    func removeSource(id: String) {
+        sources.removeAll { $0.id == id }
+        meta = meta.filter { $0.value.srcId != id }
+        _ = keychain.remove("quark_cookie_\(id)")
+        persistSources()
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+    }
+
+    // MARK: - 进度
+
+    func setProgress(srcId: String, itemId: String, t: Double, d: Double, finished: Bool? = nil, title: String? = nil, folder: String? = nil) {
+        let key = PlaybackPolicy.progressKey(srcId: srcId, itemId: itemId)
+        var entry = pos[key] ?? ProgressEntry(t: 0, d: 0, at: 0, finished: nil)
+        entry.t = max(0, t)
+        entry.d = max(0, d)
+        entry.at = Date().timeIntervalSince1970 * 1000
+        // 常规进度写入清掉 finished（重听已听完的集数时恢复续听）；显式传 finished 时以其为准
+        if let finished { entry.finished = finished } else { entry.finished = false }
+        pos[key] = entry
+        pos = PlaybackPolicy.pruneProgress(pos)
+        persistPos()
+        mirrorProgress(key: key, t: entry.t, d: entry.d, at: entry.at, title: title ?? "", folder: folder ?? "")
+    }
+
+    func progress(srcId: String, itemId: String) -> ProgressEntry? {
+        PlaybackPolicy.lookupProgress(pos, srcId: srcId, itemId: itemId)
+    }
+
+    func markFinished(srcId: String, itemId: String, duration: Double) {
+        let key = PlaybackPolicy.progressKey(srcId: srcId, itemId: itemId)
+        let old = pos[key]
+        let d = duration > 0 ? duration : (old?.d ?? 0)
+        pos[key] = ProgressEntry(t: d, d: d, at: Date().timeIntervalSince1970 * 1000, finished: true)
+        pos = PlaybackPolicy.pruneProgress(pos)
+        persistPos()
+    }
+
+    /// 原生 1s 落盘的进度镜像（UserDefaults，键 `p_<cacheKey>`，与 Android SharedPreferences 同构）。
+    private func mirrorProgress(key: String, t: Double, d: Double, at: Double, title: String, folder: String) {
+        let cacheKey = AudioCacheManager.cacheKey(title: title, sub: folder)
+        let value = "\(Int(t * 1000)),\(Int(d * 1000)),\(title)\u{0001}\(folder)\u{0001}\(Int(at))"
+        UserDefaults.standard.set(value, forKey: "p_\(cacheKey)")
+    }
+
+    /// 读取原生镜像进度（网页 localStorage 丢失时的兜底）。
+    func nativeProgress(title: String, folder: String) -> (t: Double, d: Double, at: Double)? {
+        let cacheKey = AudioCacheManager.cacheKey(title: title, sub: folder)
+        guard let value = UserDefaults.standard.string(forKey: "p_\(cacheKey)"), !value.isEmpty else { return nil }
+        let parts = value.components(separatedBy: ",")
+        guard parts.count >= 2, let tMs = Double(parts[0]), let dMs = Double(parts[1]), tMs >= 3000 else { return nil }
+        let tail = value.components(separatedBy: "\u{0001}")
+        let at = Double(tail.last ?? "") ?? 0
+        return (tMs / 1000, dMs / 1000, at)
+    }
+
+    // MARK: - 最近播放
+
+    func addRecent(item: MediaItem, srcId: String, srcName: String, folder: String, dirId: String, dirPath: String) {
+        let entry = RecentEntry(
+            key: "\(srcId)|\(item.id)",
+            name: item.name,
+            id: item.id,
+            path: item.path,
+            srcId: srcId,
+            srcName: srcName,
+            folder: folder,
+            dirId: dirId,
+            dirPath: dirPath,
+            at: Date().timeIntervalSince1970 * 1000
+        )
+        recent = PlaybackPolicy.addRecent(recent, entry: entry)
+        persistence.save(recent, to: PersistenceStore.Name.recent)
+    }
+
+    // MARK: - 片头片尾
+
+    func abConfig(srcId: String, folder: String) -> ABConfig {
+        let key = "\(srcId)|\(folder)"
+        if let cfg = ab[key] { return cfg }
+        if !folder.isEmpty, let match = ab.first(where: { $0.key.hasSuffix("|\(folder)") }) {
+            return match.value
+        }
+        return ABConfig()
+    }
+
+    func setAB(srcId: String, folder: String, config: ABConfig) {
+        let key = "\(srcId)|\(folder)"
+        let clamped = config.clamped()
+        if clamped.isEmpty {
+            ab.removeValue(forKey: key)
+        } else {
+            ab[key] = clamped
+        }
+        persistence.save(ab, to: PersistenceStore.Name.ab)
+    }
+
+    // MARK: - 刮削 / 专辑
+
+    func albumMeta(srcId: String, folderId: String) -> AlbumMeta? {
+        meta["\(srcId)|\(folderId)"]
+    }
+
+    func setAlbumMeta(_ record: AlbumMeta, srcId: String, folderId: String) {
+        var r = record
+        r.at = r.at > 0 ? r.at : Date().timeIntervalSince1970 * 1000
+        meta["\(srcId)|\(folderId)"] = r
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+    }
+
+    func removeAlbumMeta(srcId: String, folderId: String) {
+        meta.removeValue(forKey: "\(srcId)|\(folderId)")
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+    }
+
+    func clearAlbumMeta(srcId: String) {
+        meta = meta.filter { $0.value.srcId != srcId }
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+    }
+
+    /// 目录自带图优先，且不覆盖已由目录图设置的记录（app.js:990）。
+    func setFolderCover(srcId: String, srcName: String, dirId: String, dirName: String, dirPath: String, coverURL: String) {
+        let key = "\(srcId)|\(dirId)"
+        if let cur = meta[key], cur.coverFrom == "folder" { return }
+        var record = meta[key] ?? AlbumMeta(srcId: srcId, srcName: srcName, id: dirId, path: dirPath, name: dirName)
+        record.cover = coverURL
+        record.coverFrom = "folder"
+        record.at = record.at > 0 ? record.at : Date().timeIntervalSince1970 * 1000
+        meta[key] = record
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+    }
+
+    // MARK: - 队列快照
+
+    func saveQueue(_ snapshot: QueueSnapshot) {
+        let merged = QueueSnapshot.merge(previous: queue, incoming: snapshot)
+        queue = merged
+        persistence.save(merged, to: PersistenceStore.Name.queue)
+    }
+
+    // MARK: - 设置 / 书签
+
+    func updateSettings(_ change: (inout PlayerSettings) -> Void) {
+        var copy = settings
+        change(&copy)
+        settings = copy
+        persistence.save(copy, to: PersistenceStore.Name.settings)
+    }
+
+    func addBookmark(_ bookmark: Bookmark) {
+        bookmarks.insert(bookmark, at: 0)
+        persistence.save(bookmarks, to: PersistenceStore.Name.bookmarks)
+    }
+
+    func removeBookmark(id: String) {
+        bookmarks.removeAll { $0.id == id }
+        persistence.save(bookmarks, to: PersistenceStore.Name.bookmarks)
+    }
+
+    func bookmarks(srcId: String, folder: String) -> [Bookmark] {
+        bookmarks.filter { $0.srcId == srcId && $0.folder == folder }
+    }
+
+    // MARK: - 备份
+
+    func makeBackupPayload(includeSecrets: Bool) -> BackupPayload {
+        let outSources = includeSecrets ? sources : sources.map { $0.redactingSecrets() }
+        return BackupPayload(
+            format: BackupPayload.formatName,
+            schema: 1,
+            exportedAt: Date().timeIntervalSince1970 * 1000,
+            appVersion: AppInfo.versionLine,
+            includeSecrets: includeSecrets,
+            sources: outSources,
+            pos: pos,
+            recent: recent,
+            settings: settings,
+            ab: ab,
+            meta: meta,
+            queue: queue,
+            bookmarks: bookmarks
+        )
+    }
+
+    /// 导入备份：replace 覆盖全部；merge 合并（进度取 at 更新者，来源按 id 去重）。
+    @discardableResult
+    func applyBackup(_ payload: BackupPayload, mode: ImportMode) -> ImportSummary {
+        var summary = ImportSummary()
+        if mode == .replace {
+            sources = payload.sources
+            pos = payload.pos
+            recent = payload.recent
+            settings = payload.settings
+            ab = payload.ab
+            meta = payload.meta
+            queue = payload.queue
+            if queue == nil { persistence.remove(PersistenceStore.Name.queue) }
+            bookmarks = payload.bookmarks
+        } else {
+            for s in payload.sources where !sources.contains(where: { $0.id == s.id }) {
+                sources.append(s)
+            }
+            for (k, v) in payload.pos {
+                if let old = pos[k], old.at >= v.at { continue }
+                pos[k] = v
+            }
+            for (k, v) in payload.ab where ab[k] == nil { ab[k] = v }
+            for (k, v) in payload.meta {
+                if let old = meta[k], old.at >= v.at { continue }
+                meta[k] = v
+            }
+            for b in payload.bookmarks where !bookmarks.contains(where: { $0.id == b.id }) {
+                bookmarks.append(b)
+            }
+            let known = Set(recent.map { $0.key })
+            recent.append(contentsOf: payload.recent.filter { !known.contains($0.key) })
+            recent.sort { ($0.at) > ($1.at) }
+            if recent.count > 20 { recent = Array(recent.prefix(20)) }
+            if queue == nil { queue = payload.queue }
+        }
+        pos = PlaybackPolicy.pruneProgress(pos)
+        for s in sources where s.type == .quark {
+            if let c = s.cookie, !c.isEmpty { _ = keychain.setQuarkCookie(c, sourceId: s.id) }
+        }
+        persistence.save(sources, to: PersistenceStore.Name.sources)
+        persistence.save(pos, to: PersistenceStore.Name.pos)
+        persistence.save(recent, to: PersistenceStore.Name.recent)
+        persistence.save(settings, to: PersistenceStore.Name.settings)
+        persistence.save(ab, to: PersistenceStore.Name.ab)
+        persistence.save(meta, to: PersistenceStore.Name.meta)
+        persistence.save(bookmarks, to: PersistenceStore.Name.bookmarks)
+        if let q = queue { persistence.save(q, to: PersistenceStore.Name.queue) }
+
+        summary.sources = sources.count
+        summary.progressEntries = pos.count
+        summary.bookmarks = bookmarks.count
+        summary.settingsImported = payload.settings != PlayerSettings()
+        return summary
+    }
+}

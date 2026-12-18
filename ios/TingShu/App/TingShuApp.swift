@@ -1,0 +1,76 @@
+import SwiftUI
+
+@main
+@MainActor
+struct TingShuApp: App {
+    @StateObject private var env = AppEnvironment.shared
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(env)
+                .environmentObject(env.store)
+                .environmentObject(env.player)
+                .environmentObject(env.router)
+                .environmentObject(env.toasts)
+                .environmentObject(env.covers)
+        }
+    }
+}
+
+/// 根视图：NavigationStack 三屏导航（首页 → 浏览 → 播放器）+ 迷你播放条 + Toast + 退后台落盘。
+@MainActor
+struct RootView: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @EnvironmentObject private var player: AudioPlayerController
+    @EnvironmentObject private var router: AppRouter
+    @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("ts_theme") private var themeMode: String = "auto"
+
+    var body: some View {
+        let override = colorSchemeOverride
+        let effective = override ?? systemScheme
+        ZStack(alignment: .bottom) {
+            NavigationStack(path: $router.path) {
+                HomeView()
+                    .navigationDestination(for: AppRoute.self) { route in
+                        switch route {
+                        case .browse(let seed):
+                            BrowseView(seed: seed).id(seed)
+                        case .player:
+                            PlayerView()
+                        }
+                    }
+            }
+            .tint(Theme.palette(effective).accent)
+
+            if showMini {
+                MiniPlayerBar()
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            ToastOverlay()
+        }
+        .preferredColorScheme(override)
+        .background(Theme.palette(effective).bg.ignoresSafeArea())
+        .animation(.easeInOut(duration: 0.2), value: showMini)
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                player.flushProgress()
+            }
+        }
+    }
+
+    private var colorSchemeOverride: ColorScheme? {
+        switch themeMode {
+        case "dark": return .dark
+        case "light": return .light
+        default: return nil
+        }
+    }
+
+    private var showMini: Bool {
+        !router.isPlayerOnTop && !player.state.title.isEmpty
+    }
+}

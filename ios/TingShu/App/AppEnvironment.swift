@@ -1,0 +1,90 @@
+import Foundation
+import Combine
+import SwiftUI
+
+/// 依赖组装入口：持久化、网络、缓存、代理、播放器、封面加载、导航与 Toast 中心。
+@MainActor
+final class AppEnvironment: ObservableObject {
+    static let shared = AppEnvironment()
+
+    let persistence: PersistenceStore
+    let cache: AudioCacheManager
+    let keychain: KeychainHelper
+    let log: DiagnosticLog
+    let resolver: MediaResolver
+    let proxy: LocalCacheProxy
+    let player: AudioPlayerController
+    let store: AppStore
+    let backup: BackupManager
+    let covers: CoverLoader
+    let toasts: ToastCenter
+    let router: AppRouter
+
+    private init() {
+        let persistence = PersistenceStore(root: PersistenceStore.defaultRoot())
+        let keychain = KeychainHelper(service: "com.minis.tingshu")
+        let store = AppStore(persistence: persistence, keychain: keychain)
+        let cache = AudioCacheManager(root: AudioCacheManager.defaultRoot())
+        let log = DiagnosticLog()
+        let quark = QuarkClient()
+        let resolver = MediaResolver(quark: quark)
+        let proxy = LocalCacheProxy(cache: cache, quark: quark)
+        let sleepTimer = SleepTimerController()
+        let player = AudioPlayerController(
+            store: store,
+            resolver: resolver,
+            proxy: proxy,
+            cache: cache,
+            log: log,
+            sleepTimer: sleepTimer
+        )
+        let backup = BackupManager(store: store)
+        let covers = CoverLoader(cache: cache, log: log)
+        let toasts = ToastCenter()
+        let router = AppRouter()
+
+        self.persistence = persistence
+        self.keychain = keychain
+        self.store = store
+        self.cache = cache
+        self.log = log
+        self.resolver = resolver
+        self.proxy = proxy
+        self.player = player
+        self.backup = backup
+        self.covers = covers
+        covers.bookmarkProvider = { store.sources.compactMap { $0.type == .local ? $0.bookmark : nil } }
+        // 播放时静默刮削得到封面 → 让 CoverLoader 下载并落盘缓存（M2.3）
+        player.onCoverScraped = { [weak covers] coverURL in
+            covers?.load(coverURL: coverURL)
+        }
+        self.toasts = toasts
+        self.router = router
+
+        cache.resetIfVersionChanged()
+        log.append("启动 \(AppInfo.versionLine)")
+
+        // 播放器事件 → Toast（原版 window.onNativeEvent 的 toast 语义）
+        player.onEvent = { [weak self] name, payload in
+            guard let self else { return }
+            switch name {
+            case "error":
+                let message = payload["msg"] as? String ?? "播放出错"
+                Task { @MainActor in self.toasts.show(message) }
+            case "outro":
+                Task { @MainActor in self.toasts.show("已跳过片尾") }
+            case "slept":
+                Task { @MainActor in self.toasts.show("睡眠定时已到，已暂停") }
+            default:
+                break
+            }
+        }
+    }
+
+    /// 清理本地代理条目（切源/退出播放时可选调用）。
+    func shutdown() {
+        player.stop()
+        proxy.stop()
+        log.append("引擎停止")
+    }
+}

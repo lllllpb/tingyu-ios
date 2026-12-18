@@ -1,0 +1,59 @@
+import Foundation
+import Combine
+
+/// 浏览页入口（首页书架 / 来源列表 / 继续收听 跳转用）。
+struct BrowseSeed: Hashable {
+    var srcId: String
+    var dirId: String
+    var dirPath: String
+    var folder: String
+
+    static func root(_ source: Source) -> BrowseSeed {
+        BrowseSeed(srcId: source.id, dirId: "", dirPath: "", folder: source.name)
+    }
+}
+
+enum AppRoute: Hashable {
+    case browse(BrowseSeed)
+    case player
+}
+
+/// 三屏导航栈：首页 → 浏览 → 播放器（对应原 app.js 的 navBack 分层返回）。
+@MainActor
+final class AppRouter: ObservableObject {
+    @Published var path: [AppRoute] = []
+
+    var isPlayerOnTop: Bool { path.last == .player }
+
+    var topBrowseSeed: BrowseSeed? {
+        for route in path.reversed() {
+            if case .browse(let seed) = route { return seed }
+        }
+        return nil
+    }
+
+    func openBrowse(_ seed: BrowseSeed) {
+        if case .browse = path.last {
+            path[path.count - 1] = .browse(seed)
+        } else {
+            path.append(.browse(seed))
+        }
+    }
+
+    func openPlayer() {
+        if path.last != .player { path.append(.player) }
+    }
+
+    /// 书架「播放全部」等入口：直接落到浏览页 + 播放器两层。
+    func openBrowseAndPlayer(_ seed: BrowseSeed) {
+        path = [.browse(seed), .player]
+    }
+
+    /// 从播放器回到它下面的页面（浏览页或首页）。
+    func closePlayer() {
+        if path.last == .player { path.removeLast() }
+    }
+
+    /// 返回首页（关闭所有页面）。
+    func popToRoot() { path.removeAll() }
+}

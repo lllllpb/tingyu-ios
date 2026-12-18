@@ -1,0 +1,93 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-unsigned-ipa.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests (simulator, no signing)
+        run: |
+          set -o pipefail
+          # 动态取当前 runner 上最新可用 iPhone 模拟器的 UDID（按 UDID 定位，避免机型名带括号 / 多 runtime 重名匹配失败）
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          devices = data.get("devices", {})
+          best = None
+          for runtime, items in devices.items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              rank = (int(m.group(1)), int(m.group(2)))
+              for d in items:
+                  if not d.get("isAvailable", True):
+                      continue
+                  if not str(d.get("name", "")).startswith("iPhone"):
+                      continue
+                  if best is None or rank > best[0]:
+                      best = (rank, d.get("udid", ""), d.get("name", ""))
+          if not best or not best[1]:
+              sys.exit(1)
+          print(best[1])
+          ')
+          if [ -z "$SIM_UDID" ]; then
+            echo "未找到可用的 iPhone 模拟器" >&2
+            exit 1
+          fi
+          echo "Using simulator UDID: $SIM_UDID"
+          # 模拟器默认 ad-hoc 签名，不能传 CODE_SIGNING_ALLOWED=NO（带 TEST_HOST 的单测会拉不起宿主）
+          xcodebuild -quiet test \
+            -project TingShu.xcodeproj \
+            -scheme TingShu \
+            -destination "platform=iOS Simulator,id=$SIM_UDID"
+
+      - name: Build unsigned device app
+        run: |
+          xcodebuild -quiet build \
+            -project TingShu.xcodeproj \
+            -scheme TingShu \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/TingShu.app"
+          test -d "$APP"
+          rm -rf Payload TingShu-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry TingShu-unsigned.ipa Payload
+          unzip -l TingShu-unsigned.ipa | head -20
+          unzip -p TingShu-unsigned.ipa Payload/TingShu.app/Info.plist | plutil -p - | grep -E "CFBundleIdentifier|UIBackgroundModes|NSAllowsArbitraryLoads" || true
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TingShu-unsigned-ipa
+          path: ios/TingShu-unsigned.ipa
+          if-no-files-found: error
