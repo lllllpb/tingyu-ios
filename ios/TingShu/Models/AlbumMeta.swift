@@ -47,8 +47,9 @@ struct AlbumMeta: Codable, Hashable {
 /// 与 app.js `parseName` / `nameCandidates` 逐条对齐的纯字符串规则。
 enum ScrapeNaming {
 
-    private static let tokenPattern = "[（(]?(全集|畅听|完结|精校|精修版|完整版|无删减|有声书|有声剧|多人有声剧|广播剧|免费)[)）]?"
+    private static let tokenPattern = "[（(]?(全集|畅听|完结|精校|精修版|完整版|无删减|有声书|有声剧|多人有声剧|广播剧|有声读物|转存即听|免费)[)）]?"
     private static let seasonPattern = "第[一二三四五六七八九十\\d]+季"
+    private static let seasonRangePattern = "\\d+\\s*[-~～—–至]\\s*\\d+\\s*季"
     private static let extPattern = "\\.[a-z0-9]{2,4}$"
 
     private static func regex(_ pattern: String, caseInsensitive: Bool = true) -> NSRegularExpression? {
@@ -100,6 +101,7 @@ enum ScrapeNaming {
         var title = parts.first ?? raw
         title = replace(tokenPattern, "", title)
         title = replace(seasonPattern, "", title)
+        title = replace(seasonRangePattern, "", title)
         title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         title = collapseSpaces(title)
         if title.count > 40 {
@@ -163,6 +165,7 @@ enum ScrapeNaming {
         var segs = split("[丨|｜]+|_+", raw)
         if segs.isEmpty { segs = [raw] }
         if segs.isEmpty { segs = [""] }
+        add(head(replace(seasonRangePattern, " ", stripTag(raw))))
         add(head(stripTag(segs[0])))
         add(head(segs[0]))
         add(head(stripTag(raw)))
@@ -207,6 +210,7 @@ enum ScrapeNaming {
         // 既有噪音词与季号
         text = replace(tokenPattern, " ", text)
         text = replace(seasonPattern, " ", text)
+        text = replace(seasonRangePattern, " ", text)
         text = collapseSpaces(text)
         let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_|｜丨·•,，、:：~"))
         text = text.trimmingCharacters(in: trimSet)

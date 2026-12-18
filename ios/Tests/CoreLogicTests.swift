@@ -1680,11 +1680,20 @@ final class CoreLogicTests: XCTestCase {
             "卷一", "卷1", "上", "中", "下", "前", "后", "续", "终", "番外", "花絮", "彩蛋", "全集",
             "上中下", "上中下册", "CD1", "Disc 1", "Part 1", "Vol.1", "Volume 2", "Season 1", "S01",
             "我的26岁女房客 1-400",
-            "1~400", "401~800", "801~1200", "1201~1509end", "1201-1509END", "1201~1509 完", "801-1200[全集]"
+            "1~400", "401~800", "801~1200", "1201~1509end", "1201-1509END", "1201~1509 完", "801-1200[全集]",
+            "猎罪者丨001-400丨", "猎罪者丨401-835丨完", "黄金瞳丨201-400丨", "莽荒纪｜801-结局｜",
+            "雍正皇帝｜播音周正龙｜201-262｜全集", "探龙 _ 奇门遁甲，玄术江湖（001-350）",
+            "探龙 _ 奇门遁甲，玄术江湖（351-728完）", "第1-7季", "第4季-书简湖问心局", "第7季-终局之战",
+            "第3卷 烛龙风云1", "第0卷 仙界篇外传", "07第七部", "01第一部", "01.《朱元璋篇》", "01夺宫初政",
+            "大主宰（上部）", "大主宰（下部）", "官神｜上部-1227集", "官神｜下部-947集",
+            "①鬼吹灯之精绝古城", "《鬼吹灯1》系列合集（旁白：有声的紫襟）天下霸唱著，领衔多人有声剧",
+            "盗墓笔记1之七星鲁王宫(周建龙)[42回]", "盗墓笔记8之大结局上", "花絮小剧场"
         ] {
             XCTAssertTrue(LibraryScanner.isVolumeDirectoryName(name), "应为分卷: \(name)")
         }
-        for name in ["我的26岁女房客", "1984", "三体 第2季", "音书", "有声", "封面", "资料", "1", "", "80-90年代", "1509end", "1201~1509ending"] {
+        for name in ["我的26岁女房客", "1984", "三体 第2季", "音书", "有声", "封面", "资料", "1", "", "80-90年代", "1509end", "1201~1509ending",
+                     "剑来有声书1-7季", "320k高清合集", "豆豆长篇三部曲：天幕红尘（全）曹东播讲", "圣斗士星矢 (1986)",
+                     "豆豆长篇三部曲：遥远的救世主(主播：夜玖 缺失第91集)"] {
             XCTAssertFalse(LibraryScanner.isVolumeDirectoryName(name), "不应为分卷: \(name)")
         }
         for name in ["mp3", "M4A", "音频", "audio", "flac"] {
@@ -2475,6 +2484,69 @@ final class CoreLogicTests: XCTestCase {
             root: LibraryRoot(id: "r2", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
         XCTAssertEqual(category.books.map { $0.folderName }, ["书A", "书B"])
         XCTAssertTrue(category.books.allSatisfy { $0.volumeDirs == nil })
+    }
+
+    func testSeasonVolumeBookMergesIntoSingleBookAndScrapeTarget() async {
+        let seasonNames = ["第1季", "第4季-书简湖问心局", "第5季-少年向远方", "花絮小剧场"]
+        var tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-ys", name: "音书", dir: true)],
+            "d-ys": [MediaItem(id: "d-yousheng", name: "有声", dir: true)],
+            "d-yousheng": [MediaItem(id: "d-jl", name: "剑来有声书1-7季", dir: true)],
+            "d-jl": seasonNames.enumerated().map { idx, n in
+                MediaItem(id: "d-s\(idx + 1)", name: n, dir: true)
+            }
+        ]
+        for idx in 1...4 {
+            tree["d-s\(idx)"] = [MediaItem(id: "a\(idx)", name: "第\(idx).mp3", dir: false, size: 100, ext: "mp3")]
+        }
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let merged = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(merged.books.count, 1)
+        let book = merged.books[0]
+        XCTAssertEqual(book.folderName, "剑来有声书1-7季")
+        XCTAssertEqual(book.title, "剑来")
+        XCTAssertEqual(book.trackCount, 4)
+        XCTAssertEqual(Set((book.volumeDirs ?? []).map { $0.name }), Set(seasonNames))
+        XCTAssertEqual(book.dirId, "d-jl")
+
+        // 刮削规划：父目录 4 个子目录 → 只返回父目录 1 条
+        let crumbs = [
+            ScrapePlanCrumb(id: "", name: "夸克", path: ""),
+            ScrapePlanCrumb(id: "d-jl", name: "剑来有声书1-7季", path: "音书/有声/剑来有声书1-7季")
+        ]
+        let plan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-jl", currentName: "剑来有声书1-7季",
+            currentPath: "音书/有声/剑来有声书1-7季",
+            subfolders: seasonNames.enumerated().map { idx, n in
+                ScrapePlanFolder(id: "d-s\(idx + 1)", name: n, path: "音书/有声/剑来有声书1-7季/" + n)
+            },
+            breadcrumbs: crumbs
+        )
+        XCTAssertEqual(plan, [ScrapePlanTarget(id: "d-jl", name: "剑来有声书1-7季", path: "音书/有声/剑来有声书1-7季")])
+
+        // /音书/有声/ 分类目录并列多本书名不得误并
+        let categoryTree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-ys", name: "音书", dir: true)],
+            "d-ys": [MediaItem(id: "d-yousheng", name: "有声", dir: true)],
+            "d-yousheng": [
+                MediaItem(id: "d-jl", name: "剑来有声书1-7季", dir: true),
+                MediaItem(id: "d-zx", name: "赘婿", dir: true)
+            ],
+            "d-jl": [MediaItem(id: "j1", name: "1.mp3", dir: false, ext: "mp3")],
+            "d-zx": [MediaItem(id: "x1", name: "1.mp3", dir: false, ext: "mp3")]
+        ]
+        let category = await LibraryScanner(listing: FakeListing(tree: categoryTree)).scan(
+            root: LibraryRoot(id: "r2", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(Set(category.books.map { $0.folderName }), Set(["剑来有声书1-7季", "赘婿"]))
+        XCTAssertTrue(category.books.allSatisfy { $0.volumeDirs == nil })
+
+        // 书名清洗与候选
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("剑来有声书1-7季"), "剑来")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("鬼吹灯有声读物"), "鬼吹灯")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("明朝那些事儿有声书【转存即听】"), "明朝那些事儿")
+        XCTAssertEqual(ScrapeNaming.parseName("剑来有声书1-7季").title, "剑来")
+        XCTAssertEqual(ScrapeNaming.nameCandidates("剑来有声书1-7季").first, "剑来")
     }
 
     func testMissevanAndPodcastParsingCoverSizesAndSources() throws {
