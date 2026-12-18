@@ -16,6 +16,7 @@ struct BrowseSeed: Hashable {
 enum AppRoute: Hashable {
     case browse(BrowseSeed)
     case player
+    case bookDetail(bookId: String)
 }
 
 /// 三屏导航栈：首页 → 浏览 → 播放器（对应原 app.js 的 navBack 分层返回）。
@@ -54,6 +55,16 @@ final class AppRouter: ObservableObject {
         path = [.browse(seed), .player]
     }
 
+    /// 阶段 C：从书架进入书籍详情页（已是同一本就复用栈顶）。
+    func openBookDetail(_ bookId: String) {
+        if case .bookDetail(let current) = path.last, current == bookId { return }
+        if case .bookDetail = path.last {
+            path[path.count - 1] = .bookDetail(bookId: bookId)
+        } else {
+            path.append(.bookDetail(bookId: bookId))
+        }
+    }
+
     /// 从播放器回到它下面的页面（浏览页或首页）。
     func closePlayer() {
         if path.last == .player { path.removeLast() }
@@ -61,4 +72,10 @@ final class AppRouter: ObservableObject {
 
     /// 返回首页（关闭所有页面）。
     func popToRoot() { path.removeAll() }
+
+    /// 阶段 C：退出播放直回主书架（关闭浏览/播放栈并切到书架 Tab）。
+    func exitPlayerToShelf() {
+        popToRoot()
+        openShelfTab()
+    }
 }

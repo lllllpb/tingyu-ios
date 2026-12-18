@@ -26,6 +26,7 @@ struct BrowseView: View {
     @State private var showScrape = false
     @State private var scrapeTargets: [ScrapeTarget] = []
     @State private var initialized = false
+    @State private var introExpanded = false
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -37,6 +38,9 @@ struct BrowseView: View {
                     topbar(p)
                     searchBar(p)
                     summaryBar(p, visible: visible, proxy: proxy)
+                    if let book = currentBook, hasBookMeta(book) {
+                        bookIntroCard(book, p)
+                    }
                     content(p, visible: visible, proxy: proxy)
                 }
                 .onAppear { bootstrapIfNeeded() }
@@ -92,13 +96,36 @@ struct BrowseView: View {
             }
             .frame(maxWidth: .infinity)
             .multilineTextAlignment(.center)
-            iconButton("folder.badge.plus", p, "设为书库目录") { bindAsLibraryRoot() }
+            libraryMenu(p)
             iconButton("sparkles", p, "批量刮削") { openScrape() }
             iconButton("play.fill", p, "播放全部") { playAll() }
         }
         .padding(.horizontal, 14)
         .padding(.top, 6)
         .padding(.bottom, 4)
+    }
+
+    private func libraryMenu(_ p: ThemePalette) -> some View {
+        Menu {
+            Button {
+                bindAsLibraryRoot()
+            } label: {
+                Label("设为书库目录（整库扫描）", systemImage: "folder.badge.plus")
+            }
+            Button {
+                importCurrentAsSingleBook()
+            } label: {
+                Label("仅将当前目录加入书架", systemImage: "books.vertical")
+            }
+        } label: {
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(p.text)
+                .frame(width: 36, height: 36)
+                .background(Circle().fill(p.card))
+                .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+        }
+        .accessibilityLabel("书库目录")
     }
 
     private func iconButton(_ systemName: String, _ p: ThemePalette, _ hint: String, action: @escaping () -> Void) -> some View {
@@ -222,33 +249,61 @@ struct BrowseView: View {
     @ViewBuilder
     private func row(_ item: MediaItem, p: ThemePalette) -> some View {
         if item.dir {
-            Button {
-                enter(item)
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(p.accent)
-                        .frame(width: 32, height: 32)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(p.text)
-                            .lineLimit(1)
-                        Text("文件夹")
-                            .font(.system(size: 11))
+            HStack(spacing: 4) {
+                Button {
+                    enter(item)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(p.accent)
+                            .frame(width: 32, height: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(p.text)
+                                .lineLimit(1)
+                            Text("文件夹")
+                                .font(.system(size: 11))
+                                .foregroundStyle(p.text3)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(p.text3)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(p.text3)
+                    .padding(.leading, 16)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                Button {
+                    addSingleBook(item)
+                } label: {
+                    Text("加入书架")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(p.accentTint))
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 12)
+                .accessibilityLabel("将 \(item.name) 加入书架")
             }
-            .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    enter(item)
+                } label: {
+                    Label("打开", systemImage: "folder")
+                }
+                Button {
+                    addSingleBook(item)
+                } label: {
+                    Label("加入书架", systemImage: "books.vertical")
+                }
+            }
         } else {
             let playing = isCurrent(item)
             Button {
@@ -398,6 +453,10 @@ struct BrowseView: View {
 
     private func play(_ item: MediaItem) {
         guard let src = source else { return }
+        if let volumeBook = matchingVolumeBook(source: src) {
+            playBookQueue(volumeBook, source: src, startItem: item)
+            return
+        }
         let playable = MediaSorter.audioList(items)
         guard let idx = playable.firstIndex(where: { $0.id == item.id && $0.name == item.name }) else { return }
         player.startQueue(items: playable, index: idx, startItemId: item.id, source: src, folder: currentName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
@@ -406,6 +465,10 @@ struct BrowseView: View {
 
     private func playAll() {
         guard let src = source else { return }
+        if let volumeBook = matchingVolumeBook(source: src) {
+            playBookQueue(volumeBook, source: src, startItem: nil)
+            return
+        }
         let playable = MediaSorter.audioList(items)
         guard !playable.isEmpty else {
             env.toasts.show("这个目录里没有可播放的音频")
@@ -413,6 +476,75 @@ struct BrowseView: View {
         }
         player.startQueue(items: playable, index: 0, source: src, folder: currentName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
         router.openPlayer()
+    }
+
+    /// 当前目录（或当前所在分卷目录）对应的分卷书。
+    private func matchingVolumeBook(source src: Source) -> Book? {
+        let raw = currentCrumb.id
+        let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(raw, sourceId: src.id))
+        var candidates = [normalized, raw]
+        if normalized.isEmpty { candidates.append(src.id) }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: src.id, dirId: candidate)),
+               let volumes = book.volumeDirs, !volumes.isEmpty {
+                return book
+            }
+        }
+        return store.books.first { book in
+            guard book.sourceId == src.id, let volumes = book.volumeDirs else { return false }
+            return volumes.contains { volume in
+                let vid = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(volume.dirId, sourceId: src.id))
+                return vid == normalized || volume.dirId == raw
+            }
+        }
+    }
+
+    private func playBookQueue(_ book: Book, source src: Source, startItem: MediaItem?) {
+        Task {
+            do {
+                let queue = try await env.resolver.audioItems(forBook: book, source: src)
+                guard !queue.isEmpty else {
+                    env.toasts.show("这本书里没有可播放的音频")
+                    return
+                }
+                let startIndex: Int
+                if let startItem,
+                   let idx = queue.firstIndex(where: { $0.id == startItem.id && $0.name == startItem.name }) {
+                    startIndex = idx
+                } else {
+                    startIndex = 0
+                }
+                let folder = book.folderName.isEmpty ? book.displayTitle : book.folderName
+                player.startQueue(items: queue, index: startIndex, startItemId: startItem?.id, source: src, folder: folder, dirId: book.dirId, dirPath: book.dirPath)
+                router.openPlayer()
+            } catch {
+                env.toasts.show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func addSingleBook(_ item: MediaItem) {
+        guard let src = source else {
+            env.toasts.show("这个来源已被删除")
+            return
+        }
+        let cleanId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(dirId(for: item), sourceId: src.id))
+        let path = LibraryScanner.childDirPath(parent: currentCrumb.path, childName: item.name)
+        env.library.importSingleBook(source: src, dirId: cleanId, dirPath: path, name: item.name)
+        env.toasts.show("正在将「\(item.name)」加入书架并刮削…")
+    }
+
+    private func importCurrentAsSingleBook() {
+        guard let src = source else {
+            env.toasts.show("这个来源已被删除")
+            return
+        }
+        let rawId = currentCrumb.id
+        let cleanId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(rawId, sourceId: src.id))
+        let isRootLevel = rawId.isEmpty || rawId == src.id || cleanId.isEmpty
+        let displayName = isRootLevel ? src.name : currentName
+        env.library.importSingleBook(source: src, dirId: cleanId, dirPath: currentCrumb.path, name: displayName)
+        env.toasts.show("正在将「\(displayName)」加入书架并刮削…")
     }
 
     private func locateCurrent(visible: [MediaItem], proxy: ScrollViewProxy) {
@@ -445,6 +577,78 @@ struct BrowseView: View {
         )
         env.library.scan(root: root)
         env.toasts.show("已设为书库目录「\(root.displayName)」，开始扫描并自动刮削…")
+    }
+
+    // MARK: - 书籍简介卡（进入书目录顶部，紧凑可折叠）
+
+    /// 当前目录（或分卷目录）对应的书架 Book。
+    private var currentBook: Book? {
+        let raw = currentCrumb.id
+        let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(raw, sourceId: seed.srcId))
+        if let book = store.book(id: Book.makeId(sourceId: seed.srcId, dirId: normalized)) { return book }
+        if normalized != raw, let book = store.book(id: Book.makeId(sourceId: seed.srcId, dirId: raw)) { return book }
+        return nil
+    }
+
+    private func hasBookMeta(_ book: Book) -> Bool {
+        !book.author.isEmpty || !book.narrator.isEmpty || !book.desc.isEmpty || !(book.category ?? "").isEmpty
+    }
+
+    private func bookIntroCard(_ book: Book, _ p: ThemePalette) -> some View {
+        var metaParts: [String] = []
+        if !book.author.isEmpty { metaParts.append(book.author) }
+        if !book.narrator.isEmpty { metaParts.append("演播 " + book.narrator) }
+        let meta = metaParts.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(book.displayTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if let category = book.category, !category.isEmpty {
+                    Text(category)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(p.accentTint))
+                }
+                if !book.desc.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { introExpanded.toggle() }
+                    } label: {
+                        Image(systemName: introExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(p.text3)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if !meta.isEmpty {
+                Text(meta)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.text3)
+                    .lineLimit(1)
+            }
+            if !book.desc.isEmpty {
+                Text(book.desc)
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.text2)
+                    .lineSpacing(2)
+                    .lineLimit(introExpanded ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 4)
     }
 
     private func openScrape() {

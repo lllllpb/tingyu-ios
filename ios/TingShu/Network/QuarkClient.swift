@@ -48,13 +48,15 @@ final class QuarkClient {
     private let session: URLSession
     /// 阶段 A：直链探活专用会话（无 Cookie 托管 + 302 保头），不复用 API 的 JSON 会话。
     private let probeSession: URLSession
+    private let log: DiagnosticLog?
     private let probeLock = NSLock()
     private var lastProbeAt: [String: Date] = [:]
     private let cacheLock = NSLock()
     private var resolveCache: [String: ResolveCacheEntry] = [:]
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, log: DiagnosticLog? = nil) {
         self.session = session
+        self.log = log
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 6
         config.httpShouldSetCookies = false
@@ -183,15 +185,16 @@ final class QuarkClient {
             request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
             do {
-                let (data, _) = try await sendChecked(request)
+                let (data, http) = try await sendChecked(request)
                 guard let downloadURL = QuarkParsing.parseDownloadURL(data) else {
                     lastError = .http("未取到下载地址")
                     continue
                 }
+                let effectiveCookie = Self.mergedCookie(base: cookie, response: http)
                 let headers = [
                     "User-Agent": TingShuHTTP.userAgent,
                     "Referer": TingShuHTTP.quarkReferer,
-                    "Cookie": cookie
+                    "Cookie": effectiveCookie
                 ]
                 try await probeIfNeeded(cookieTag: cookieTag, urlString: downloadURL, headers: headers)
                 let resolved = QuarkResolved(url: downloadURL, headers: headers)
@@ -255,8 +258,25 @@ final class QuarkClient {
         case failed(Int)
     }
 
+    /// `/file/download` 会刷新 `__puus` 等 Cookie：合并 Set-Cookie 后再发给 CDN 直链，避免 412/403。
+    static func mergedCookie(base: String, response: HTTPURLResponse) -> String {
+        var headers: [String] = []
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String, k.lowercased() == "set-cookie", let s = value as? String {
+                headers.append(s)
+            }
+        }
+        if headers.isEmpty, let combined = response.value(forHTTPHeaderField: "Set-Cookie"), !combined.isEmpty {
+            headers.append(combined)
+        }
+        guard !headers.isEmpty else { return base }
+        return QuarkParsing.mergeSetCookie(baseCookie: base, setCookieHeaders: headers)
+    }
+
     static func probeVerdict(status: Int, contentType: String?, head: Data) -> ProbeVerdict {
         if status == 401 || status == 403 { return .invalidCookie }
+        // 阶段 C：CDN 412（预条件失败，常见于 Cookie/直链不同步）按告警失败返回，由缓存/代理层重解析。
+        if status == 412 { return .failed(412) }
         guard status == 200 || status == 206 else { return .failed(status) }
         guard AudioResponsePolicy.isAcceptableContentType(contentType) else { return .notAudio }
         // 阶段 A：<4 字节无法判定容器（CDN 截断的探针响应），放行交给播放期缓存泵校验，
@@ -309,8 +329,13 @@ final class QuarkClient {
             case .notAudio:
                 clearProbe(cookieTag)
                 throw QuarkError.http("直链返回非音频内容")
-            case .failed:
-                break
+            case .failed(let status):
+                if status == 412 {
+                    clearProbe(cookieTag)
+                    log?.append("quark.probe warn status=412 precondition_failed → 下次重新探活")
+                } else {
+                    log?.append("quark.probe warn status=\(status)")
+                }
             }
         } catch let error as QuarkError {
             throw error

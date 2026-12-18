@@ -75,6 +75,67 @@ enum QuarkParsing {
         return nil
     }
 
+    /// 合并 `Set-Cookie` 头到现有 Cookie（同键覆盖；空值视为删除；新键按出现顺序追加）。
+    static func mergeSetCookie(baseCookie: String, setCookieHeaders: [String]) -> String {
+        var order: [String] = []
+        var values: [String: String] = [:]
+        func apply(name: String, value: String) {
+            guard !name.isEmpty else { return }
+            if value.isEmpty {
+                values.removeValue(forKey: name)
+                order.removeAll { $0 == name }
+                return
+            }
+            if values[name] == nil { order.append(name) }
+            values[name] = value
+        }
+        for segment in baseCookie.split(separator: ";") {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = trimmed[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            if values[String(name)] == nil { order.append(String(name)) }
+            values[String(name)] = value
+        }
+        for header in setCookieHeaders {
+            for line in splitSetCookieHeader(header) {
+                let first = line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+                let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = trimmed.firstIndex(of: "=") else { continue }
+                let name = trimmed[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                apply(name: String(name), value: value)
+            }
+        }
+        return order.compactMap { name in values[name].map { "\(name)=\($0)" } }.joined(separator: "; ")
+    }
+
+    /// 兼容 Foundation 将多条 Set-Cookie 合并在同一字段里（逗号分隔）；不误切 Expires 里的日期逗号。
+    private static func splitSetCookieHeader(_ header: String) -> [String] {
+        var out: [String] = []
+        for rawLine in header.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let line = String(rawLine)
+            var start = line.startIndex
+            var cursor = line.startIndex
+            while cursor < line.endIndex {
+                if line[cursor] == "," {
+                    let afterComma = line.index(after: cursor)
+                    let rest = line[afterComma...].drop(while: { $0 == " " || $0 == "\t" })
+                    let nameChars = rest.prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "." }
+                    let afterName = rest.dropFirst(nameChars.count)
+                    if !nameChars.isEmpty, afterName.first == "=" {
+                        out.append(String(line[start..<cursor]))
+                        start = afterComma
+                    }
+                }
+                cursor = line.index(after: cursor)
+            }
+            out.append(String(line[start...]))
+        }
+        return out.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     static func extensionOf(_ name: String) -> String {
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return "" }
         let suffix = String(name[name.index(after: dot)...]).lowercased()

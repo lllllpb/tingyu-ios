@@ -7,13 +7,15 @@ struct BookCoverView: View {
     let title: String
     let coverURL: String?
     var cornerRadius: CGFloat = Theme.rSm
+    /// 书封宽高比（默认 1:1；书架卡片传 2/3）。
+    var coverAspectRatio: CGFloat = 1
 
     @EnvironmentObject private var covers: CoverLoader
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Color.clear
-            .aspectRatio(1, contentMode: .fit)
+            .aspectRatio(coverAspectRatio, contentMode: .fit)
             .overlay(
                 ZStack {
                     if let url = coverURL, !url.isEmpty, let image = covers.image(for: url) {

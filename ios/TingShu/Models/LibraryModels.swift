@@ -1,12 +1,31 @@
 import Foundation
 
-/// 封面来源（四级降级链：目录自带 → 百度百科 → 搜狗 → 必应 → 矢量书封）。
+/// 封面 / 元数据来源（有声书多源链：喜马拉雅 → 蜻蜓 FM → 微信读书 → 百度百科 → 搜狗 → 必应 → 矢量书封）。
+/// 新增 case 保持原始字符串不变，旧 `books.json` / `meta.json` 仍可无损解码。
 enum CoverSource: String, Codable, CaseIterable, Sendable {
     case directory
+    case ximalaya
+    case qingting
+    case weread
+    case douban
     case baike
     case sogou
     case bing
     case vector
+
+    var displayName: String {
+        switch self {
+        case .directory: return "目录封面"
+        case .ximalaya: return "喜马拉雅"
+        case .qingting: return "蜻蜓FM"
+        case .weread: return "微信读书"
+        case .douban: return "豆瓣读书"
+        case .baike: return "百度百科"
+        case .sogou: return "搜狗图片"
+        case .bing: return "必应图片"
+        case .vector: return "矢量书封"
+        }
+    }
 }
 
 /// 书库根目录绑定：把某个来源下的目录（空串 = 根）交给扫描器递归找书。
@@ -43,7 +62,22 @@ struct LibraryRoot: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// 书架上的「一本书」= 一个叶子目录（直接含音频文件的目录）。
+/// 分卷子目录（如 `1-400`、`401-800`、`卷一`）：同一本书的不同分卷，归并到父 `Book`。
+struct BookVolume: Codable, Hashable, Sendable {
+    var dirId: String
+    var dirPath: String
+    var name: String
+    var trackCount: Int
+
+    init(dirId: String, dirPath: String = "", name: String, trackCount: Int = 0) {
+        self.dirId = dirId
+        self.dirPath = dirPath
+        self.name = name
+        self.trackCount = trackCount
+    }
+}
+
+/// 书架上的「一本书」= 一个叶子目录（直接含音频文件的目录），或分卷归并后的父目录。
 /// `id = "<sourceId>|<dirId>"` 与 `AlbumMeta.key` 兼容，可复用既有进度/收藏。
 struct Book: Codable, Hashable, Identifiable, Sendable {
     var id: String
@@ -64,6 +98,16 @@ struct Book: Codable, Hashable, Identifiable, Sendable {
     var discoveredAt: Double
     var scrapedAt: Double
     var coverLocked: Bool
+    /// 阶段 C：分卷目录列表（缺省 nil，旧 books.json 无损解码）；父目录本身无直接音频时一并归并。
+    var volumeDirs: [BookVolume]?
+    /// 阶段 C：有声书分类（喜马拉雅 / 蜻蜓 FM 回填；可选，旧 JSON 缺省 nil）。
+    var category: String?
+    /// 阶段 C：元数据主来源（ximalaya / qingting / weread / douban / baike；可选，旧 JSON 缺省 nil）。
+    var metaSource: String?
+    /// 阶段 C：有声书标签（喜马拉雅专辑 tags；可选，旧 JSON 缺省 nil）。
+    var tags: [String]?
+    /// 阶段 C：是否完结（喜马拉雅 isFinished；可选，旧 JSON 缺省 nil）。
+    var isFinished: Bool?
 
     init(
         id: String = "",
@@ -83,7 +127,12 @@ struct Book: Codable, Hashable, Identifiable, Sendable {
         totalSize: Int64 = 0,
         discoveredAt: Double = 0,
         scrapedAt: Double = 0,
-        coverLocked: Bool = false
+        coverLocked: Bool = false,
+        volumeDirs: [BookVolume]? = nil,
+        category: String? = nil,
+        metaSource: String? = nil,
+        tags: [String]? = nil,
+        isFinished: Bool? = nil
     ) {
         self.id = id.isEmpty ? Book.makeId(sourceId: sourceId, dirId: dirId) : id
         self.sourceId = sourceId
@@ -103,6 +152,11 @@ struct Book: Codable, Hashable, Identifiable, Sendable {
         self.discoveredAt = discoveredAt
         self.scrapedAt = scrapedAt
         self.coverLocked = coverLocked
+        self.volumeDirs = volumeDirs
+        self.category = category
+        self.metaSource = metaSource
+        self.tags = tags
+        self.isFinished = isFinished
     }
 
     static func makeId(sourceId: String, dirId: String) -> String {
@@ -150,7 +204,11 @@ enum LibraryMigration {
                 totalSize: 0,
                 discoveredAt: record.at > 0 ? record.at : now,
                 scrapedAt: record.at,
-                coverLocked: false
+                coverLocked: false,
+                category: record.category,
+                metaSource: record.metaSource,
+                tags: record.tags,
+                isFinished: record.isFinished
             ))
         }
         return out.sorted { $0.discoveredAt > $1.discoveredAt }

@@ -479,7 +479,7 @@ final class AudioCacheSession: NSObject, URLSessionDataDelegate {
         }
         log?.append("cache.resp status=\(status) ctype=\(ctype ?? "-") len=\(contentLength) cr=\(crHeader ?? "-") elapsed=\(elapsedMs)ms")
 
-        if status == 401 || status == 403 || status == 404 {
+        if AudioResponsePolicy.shouldReresolve(status: status) {
             let canRetry: Bool = withState {
                 let can = !reresolved && activeRef.canResolve
                 if can { reresolved = true }

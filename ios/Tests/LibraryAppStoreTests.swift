@@ -104,4 +104,31 @@ final class LibraryAppStoreTests: XCTestCase {
         XCTAssertEqual(replaceSummary.books, 1)
         XCTAssertEqual(store.books.first?.coverSource, .sogou)
     }
+
+    @MainActor
+    func testExitPlayerToShelfPopsToRootAndSelectsShelfTab() {
+        let router = AppRouter()
+        router.selectedTab = 1
+        let seed = BrowseSeed(srcId: "s1", dirId: "d1", dirPath: "音书/书1", folder: "书1")
+        router.openBrowseAndPlayer(seed)
+        XCTAssertEqual(router.path, [.browse(seed), .player])
+        XCTAssertTrue(router.isPlayerOnTop)
+        router.exitPlayerToShelf()
+        XCTAssertTrue(router.path.isEmpty)
+        XCTAssertEqual(router.selectedTab, 0)
+    }
+
+    @MainActor
+    func testOpenBookDetailPushesAndReusesTop() {
+        let router = AppRouter()
+        router.openBookDetail("s1|d1")
+        XCTAssertEqual(router.path, [.bookDetail(bookId: "s1|d1")])
+        router.openBookDetail("s1|d1")
+        XCTAssertEqual(router.path.count, 1)
+        router.openBookDetail("s1|d2")
+        XCTAssertEqual(router.path, [.bookDetail(bookId: "s1|d2")])
+        router.openBrowse(BrowseSeed(srcId: "s1", dirId: "d1", dirPath: "p", folder: "书"))
+        XCTAssertEqual(router.path.count, 2)
+    }
+
 }

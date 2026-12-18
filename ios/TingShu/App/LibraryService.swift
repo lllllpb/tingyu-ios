@@ -46,6 +46,84 @@ final class LibraryService: ObservableObject {
         start(roots: [root], rescrapeAll: false)
     }
 
+    /// 阶段 C：单本入库 — 只扫描目标目录（含分卷归并）并仅刮削这一本书；
+    /// 使用 `singleRootId` 独立 rootId，不被其他整库根扫描误删。
+    func importSingleBook(source: Source, dirId: String, dirPath: String, name: String) {
+        if scanning || scraping {
+            log.append("单本入库跳过：正在扫描/刮削")
+            return
+        }
+        let canonical = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(dirId, sourceId: source.id))
+        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? source.name : name
+        let root = LibraryRoot(
+            id: LibraryScanner.singleRootId(sourceId: source.id, dirId: canonical),
+            sourceId: source.id,
+            dirId: canonical,
+            dirPath: dirPath,
+            displayName: displayName
+        )
+        generation += 1
+        let gen = generation
+        scanning = true
+        scraping = false
+        progress = nil
+        scrapeTotal = 0
+        scrapeDone = 0
+        scrapeCurrent = ""
+        scanTask = Task { [weak self] in
+            await self?.runSingleImport(root: root, source: source, gen: gen)
+        }
+    }
+
+    private func runSingleImport(root: LibraryRoot, source: Source, gen: Int) async {
+        activeRootId = root.id
+        let scanner = LibraryScanner(listing: resolver)
+        let result = await scanner.scan(root: root, source: source) { [weak self] p in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.progress = p
+            }
+        }
+        defer {
+            if generation == gen {
+                scanning = false
+                scraping = false
+                activeRootId = nil
+                progress = nil
+                scrapeCurrent = ""
+            }
+        }
+        guard !Task.isCancelled, generation == gen else { return }
+        let now = Date().timeIntervalSince1970 * 1000
+        store.applyScan(rootId: root.id, scanned: result.books, scannedAt: now)
+        if !result.failures.isEmpty {
+            let sample = result.failures.prefix(2).joined(separator: " | ")
+            log.append("单本入库失败 \(root.displayName): \(sample)")
+        }
+        log.append("单本入库 \(root.displayName) 目录=\(result.scannedDirs) 书=\(result.books.count)")
+        guard !result.books.isEmpty else {
+            log.append("单本入库未发现音频: \(root.displayName)")
+            return
+        }
+        let targetDirId = root.dirId.isEmpty ? source.id : root.dirId
+        guard let targetBook = result.books.first(where: { $0.dirId == targetDirId }) ?? result.books.first,
+              let current = store.book(id: targetBook.id) else { return }
+        guard !current.coverLocked, current.scrapedAt == 0 else { return }
+        scrapeTotal = 1
+        scrapeDone = 0
+        scraping = true
+        scrapeCurrent = current.displayTitle
+        await scrapeAndStore(
+            book: current,
+            coverItem: result.coverItems[current.id],
+            query: nil,
+            lock: false,
+            allowDirectory: true
+        )
+        scrapeDone = 1
+        scraping = false
+    }
+
     func cancel() {
         generation += 1
         scanTask?.cancel()
@@ -192,11 +270,17 @@ final class LibraryService: ObservableObject {
             } else if let oq = overrideCandidates?.first {
                 updated.title = ScrapeNaming.cleanBookTitle(oq)
             }
-            if let a = outcome.author, !a.isEmpty { updated.author = a }
-            if let d = outcome.desc, !d.isEmpty { updated.desc = d }
         } else if let oq = overrideCandidates?.first {
             updated.title = ScrapeNaming.cleanBookTitle(oq)
         }
+        // 阶段 C：有声书多源文本元数据（喜马拉雅 / 蜻蜓 FM / 微信读书 / 百度百科）回填
+        if let a = outcome.author, !a.isEmpty { updated.author = a }
+        if let n = outcome.narrator, !n.isEmpty { updated.narrator = n }
+        if let d = outcome.desc, !d.isEmpty { updated.desc = d }
+        if let c = outcome.category, !c.isEmpty { updated.category = c }
+        if let m = outcome.metaSource, !m.isEmpty { updated.metaSource = m }
+        if let tags = outcome.tags, !tags.isEmpty { updated.tags = tags }
+        if let finished = outcome.isFinished { updated.isFinished = finished }
         if !outcome.coverURL.isEmpty {
             updated.coverURL = outcome.coverURL
             updated.coverSource = outcome.coverSource
@@ -204,13 +288,39 @@ final class LibraryService: ObservableObject {
             updated.coverSource = .vector
         }
         if let item { updated.coverItemId = item.id }
-        updated.scrapedAt = Date().timeIntervalSince1970 * 1000
+        let now = Date().timeIntervalSince1970 * 1000
+        updated.scrapedAt = now
         if lock { updated.coverLocked = true }
         store.updateBook(updated)
+        syncAlbumMeta(updated, source: source, now: now)
         if !updated.coverURL.isEmpty {
             covers.load(coverURL: updated.coverURL)
         }
-        log.append("书库刮削 \(updated.displayTitle) cover=\(updated.coverSource.rawValue) baike=\(outcome.baikeHit)")
+        log.append("书库刮削 \(updated.displayTitle) cover=\(updated.coverSource.rawValue) meta=\(updated.metaSource ?? "-") baike=\(outcome.baikeHit)")
+    }
+
+    /// 把刮削出的 author / narrator / desc / category / metaSource 同步落盘到 AlbumMeta（旧页面 / 备份兼容）。
+    private func syncAlbumMeta(_ book: Book, source: Source, now: Double) {
+        let metaId = book.dirId.isEmpty ? source.id : book.dirId
+        var record = store.albumMeta(srcId: book.sourceId, folderId: metaId)
+            ?? AlbumMeta(srcId: book.sourceId, srcName: source.name, id: metaId, path: book.dirPath, name: book.folderName)
+        record.name = book.folderName
+        record.path = book.dirPath
+        record.title = book.displayTitle
+        record.author = book.author
+        record.narrator = book.narrator
+        record.desc = book.desc
+        record.category = book.category
+        record.metaSource = book.metaSource
+        record.tags = book.tags
+        record.isFinished = book.isFinished
+        if !book.coverURL.isEmpty {
+            record.cover = book.coverURL
+            if record.coverFrom == nil { record.coverFrom = book.coverSource.rawValue }
+        }
+        record.failed = false
+        record.at = now
+        store.setAlbumMeta(record, srcId: book.sourceId, folderId: metaId)
     }
 
     private func findCoverItem(book: Book, source: Source) async -> MediaItem? {

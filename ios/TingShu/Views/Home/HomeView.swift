@@ -303,6 +303,22 @@ struct HomeView: View {
         return store.albumMeta(srcId: srcId, folderId: dirId)?.cover
     }
 
+    private func resumeVolumeBook(srcId: String, dirId: String) -> Book? {
+        let trimmed = dirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidates = [dirId]
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" { candidates.append(srcId) }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: srcId, dirId: candidate)),
+               let volumes = book.volumeDirs, !volumes.isEmpty {
+                return book
+            }
+        }
+        return store.books.first { book in
+            guard book.sourceId == srcId, let volumes = book.volumeDirs else { return false }
+            return volumes.contains { $0.dirId == dirId || $0.dirId == trimmed }
+        }
+    }
+
     private func resume(_ info: ContinueInfo) {
         guard let src = store.source(id: info.srcId) else {
             env.toasts.show("这个来源已被删除")
@@ -318,13 +334,22 @@ struct HomeView: View {
         Task {
             defer { resumeBusy = false }
             do {
-                let result = try await env.resolver.listAll(source: src, dirId: info.dirId)
-                let playable = MediaSorter.audioList(result.items)
+                let volumeBook = resumeVolumeBook(srcId: info.srcId, dirId: info.dirId)
+                let playable: [MediaItem]
+                if let volumeBook {
+                    playable = try await env.resolver.audioItems(forBook: volumeBook, source: src)
+                } else {
+                    let result = try await env.resolver.listAll(source: src, dirId: info.dirId)
+                    playable = MediaSorter.audioList(result.items)
+                }
                 guard let idx = playable.firstIndex(where: { $0.id == info.itemId || $0.name == info.itemName }) else {
                     env.toasts.show("目录里没找到上次那一集")
                     return
                 }
-                player.startQueue(items: playable, index: idx, startItemId: info.itemId, source: src, folder: info.folder, dirId: info.dirId, dirPath: info.dirPath)
+                let folder = volumeBook.map { $0.folderName.isEmpty ? $0.displayTitle : $0.folderName } ?? info.folder
+                let dirId = volumeBook?.dirId ?? info.dirId
+                let dirPath = volumeBook?.dirPath ?? info.dirPath
+                player.startQueue(items: playable, index: idx, startItemId: info.itemId, source: src, folder: folder, dirId: dirId, dirPath: dirPath)
                 router.openPlayer()
             } catch {
                 env.toasts.show(error.localizedDescription)
@@ -365,38 +390,61 @@ struct HomeView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 30)
         } else {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 Text("我的书架")
                     .font(.system(size: 11, weight: .semibold))
                     .tracking(1.4)
                     .foregroundStyle(p.text3)
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 12, alignment: .top),
-                        GridItem(.flexible(), spacing: 12, alignment: .top),
-                        GridItem(.flexible(), spacing: 12, alignment: .top)
-                    ],
-                    alignment: .leading,
-                    spacing: 18
-                ) {
-                    ForEach(books) { book in
-                        BookCard(
-                            book: book,
-                            subtitle: subtitle(for: book),
-                            progress: progressRatio(for: book),
-                            palette: p,
-                            onOpen: { openBook(book) },
-                            onRenameRescrape: { beginRescrape(book) },
-                            onRescrape: {
-                                env.library.rescrape(bookId: book.id)
-                                env.toasts.show("正在重新刮削《\(book.displayTitle)》…")
-                            },
-                            onRemove: { removeBook(book) }
-                        )
+                VStack(alignment: .leading, spacing: 18) {
+                    ForEach(Array(shelfRows(books).enumerated()), id: \.offset) { entry in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(entry.element) { book in
+                                    BookCard(
+                                        book: book,
+                                        subtitle: subtitle(for: book),
+                                        progress: progressRatio(for: book),
+                                        palette: p,
+                                        onOpen: { openBook(book) },
+                                        onRenameRescrape: { beginRescrape(book) },
+                                        onRescrape: {
+                                            env.library.rescrape(bookId: book.id)
+                                            env.toasts.show("正在重新刮削《\(book.displayTitle)》…")
+                                        },
+                                        onRemove: { removeBook(book) }
+                                    )
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                if entry.element.count < 3 {
+                                    ForEach(0..<(3 - entry.element.count), id: \.self) { _ in
+                                        Color.clear.frame(maxWidth: .infinity)
+                                    }
+                                }
+                            }
+                            shelfPlank(p)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func shelfRows(_ books: [Book]) -> [[Book]] {
+        stride(from: 0, to: books.count, by: 3).map { start in
+            Array(books[start..<min(start + 3, books.count)])
+        }
+    }
+
+    private func shelfPlank(_ p: ThemePalette) -> some View {
+        Capsule()
+            .fill(LinearGradient(
+                colors: [p.line.opacity(0), p.line2.opacity(0.55), p.line.opacity(0)],
+                startPoint: .leading,
+                endPoint: .trailing
+            ))
+            .frame(height: 4)
+            .shadow(color: p.shadowSoft, radius: 2, x: 0, y: 1)
+            .padding(.horizontal, 2)
     }
 
     private func emptyShelf(_ p: ThemePalette) -> some View {
@@ -434,6 +482,7 @@ struct HomeView: View {
     private func subtitle(for book: Book) -> String {
         var parts: [String] = []
         if !book.author.isEmpty { parts.append(book.author) }
+        if !book.narrator.isEmpty { parts.append(book.narrator) }
         if book.trackCount > 0 { parts.append("\(book.trackCount) 集") }
         if parts.isEmpty {
             parts.append(store.source(id: book.sourceId)?.name ?? "已迁移")
@@ -469,13 +518,7 @@ struct HomeView: View {
     }
 
     private func openBook(_ book: Book) {
-        let dirId = book.dirId == book.sourceId ? "" : book.dirId
-        router.openBrowse(BrowseSeed(
-            srcId: book.sourceId,
-            dirId: dirId,
-            dirPath: book.dirPath,
-            folder: book.folderName.isEmpty ? book.displayTitle : book.folderName
-        ))
+        router.openBookDetail(book.id)
     }
 
     private func beginRescrape(_ book: Book) {
@@ -570,28 +613,53 @@ private struct BookCard: View {
     let onRemove: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Button(action: onOpen) {
-                BookCoverView(title: book.displayTitle, coverURL: book.coverURL.isEmpty ? nil : book.coverURL, cornerRadius: 10)
-                    .shadow(color: palette.shadowSoft, radius: 8, x: 0, y: 4)
+                BookCoverView(
+                    title: book.displayTitle,
+                    coverURL: book.coverURL.isEmpty ? nil : book.coverURL,
+                    cornerRadius: 12,
+                    coverAspectRatio: 2.0 / 3.0
+                )
+                .overlay(alignment: .leading) {
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(palette.scheme == .dark ? 0.16 : 0.28),
+                            Color.white.opacity(0.02)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 7)
+                    .allowsHitTesting(false)
+                }
+                .overlay(alignment: .bottom) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.black.opacity(0.28)).frame(height: 3)
+                            Capsule().fill(Color.white.opacity(0.92))
+                                .frame(width: geo.size.width * CGFloat(min(1, max(0, progress))), height: 3)
+                        }
+                    }
+                    .frame(height: 3)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: palette.shadowBook, radius: 12, x: 0, y: 8)
+                .shadow(color: palette.shadowSoft, radius: 3, x: 0, y: 1)
             }
             .buttonStyle(.plain)
             Text(book.displayTitle)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(palette.text)
                 .lineLimit(1)
+                .padding(.top, 3)
             Text(subtitle)
-                .font(.system(size: 11))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.text3)
                 .lineLimit(1)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(palette.line).frame(height: 3)
-                    Capsule().fill(palette.accent)
-                        .frame(width: geo.size.width * CGFloat(min(1, max(0, progress))), height: 3)
-                }
-            }
-            .frame(height: 3)
         }
         .contentShape(Rectangle())
         .contextMenu {

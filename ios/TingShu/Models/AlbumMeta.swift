@@ -16,6 +16,11 @@ struct AlbumMeta: Codable, Hashable {
     var at: Double
     var coverFrom: String?
     var failed: Bool?
+    /// 阶段 C：分类 / 元数据主来源 / 标签 / 完结状态（可选，旧 meta.json 无损解码）。
+    var category: String?
+    var metaSource: String?
+    var tags: [String]?
+    var isFinished: Bool?
 
     static func key(srcId: String, id: String) -> String { "\(srcId)|\(id)" }
 
@@ -32,6 +37,10 @@ struct AlbumMeta: Codable, Hashable {
         self.cover = ""
         self.url = ""
         self.at = 0
+        self.category = nil
+        self.metaSource = nil
+        self.tags = nil
+        self.isFinished = nil
     }
 }
 

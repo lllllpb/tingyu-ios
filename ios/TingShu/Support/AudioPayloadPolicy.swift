@@ -7,27 +7,44 @@ enum AudioMagic {
         case mp3, aac, mp4, flac, ogg, wav, aiff, ape, mkv
     }
 
-    /// 前 16 字节足以判定全部受支持容器；不足 4 字节或无法识别返回 nil。
+    /// 阶段 C：扫描前 64 字节（跳过前导 0x00 填充再匹配容器/MPEG 帧同步）；不足 4 字节或无法识别返回 nil。
     static func sniff(_ data: Data) -> Container? {
-        let bytes = [UInt8](data.prefix(16))
+        let bytes = [UInt8](data.prefix(64))
         guard bytes.count >= 4 else { return nil }
-        if bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 { return .mp3 } // "ID3"
-        if bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43 { return .flac }
-        if bytes[0] == 0x4F, bytes[1] == 0x67, bytes[2] == 0x67, bytes[3] == 0x53 { return .ogg } // "OggS"
-        if bytes[0] == 0x46, bytes[1] == 0x4F, bytes[2] == 0x52, bytes[3] == 0x4D { return .aiff } // "FORM"
-        if bytes[0] == 0x1A, bytes[1] == 0x45, bytes[2] == 0xDF, bytes[3] == 0xA3 { return .mkv } // EBML 0x1A45DFA3
-        if bytes[0] == 0x4D, bytes[1] == 0x41, bytes[2] == 0x43, bytes[3] == 0x20 { return .ape } // "MAC "
-        if bytes.count >= 12 {
-            // "RIFF" .... "WAVE"
-            if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
-               bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45 { return .wav }
-            // .... "ftyp"（m4a/m4b/mp4）
-            if bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 { return .mp4 }
+        var starts = [0]
+        if let firstNonZero = bytes.firstIndex(where: { $0 != 0 }), firstNonZero != 0, firstNonZero + 4 <= bytes.count {
+            starts.append(firstNonZero)
+        }
+        for start in starts {
+            if start + 4 <= bytes.count {
+                if bytes[start] == 0x49, bytes[start + 1] == 0x44, bytes[start + 2] == 0x33 { return .mp3 } // "ID3"
+                if bytes[start] == 0x66, bytes[start + 1] == 0x4C, bytes[start + 2] == 0x61, bytes[start + 3] == 0x43 { return .flac }
+                if bytes[start] == 0x4F, bytes[start + 1] == 0x67, bytes[start + 2] == 0x67, bytes[start + 3] == 0x53 { return .ogg } // "OggS"
+                if bytes[start] == 0x46, bytes[start + 1] == 0x4F, bytes[start + 2] == 0x52, bytes[start + 3] == 0x4D { return .aiff } // "FORM"
+                if bytes[start] == 0x1A, bytes[start + 1] == 0x45, bytes[start + 2] == 0xDF, bytes[start + 3] == 0xA3 { return .mkv } // EBML 0x1A45DFA3
+                if bytes[start] == 0x4D, bytes[start + 1] == 0x41, bytes[start + 2] == 0x43, bytes[start + 3] == 0x20 { return .ape } // "MAC "
+            }
+            if start + 12 <= bytes.count,
+               bytes[start] == 0x52, bytes[start + 1] == 0x49, bytes[start + 2] == 0x46, bytes[start + 3] == 0x46,
+               bytes[start + 8] == 0x57, bytes[start + 9] == 0x41, bytes[start + 10] == 0x56, bytes[start + 11] == 0x45 { return .wav }
+            if start + 8 <= bytes.count,
+               bytes[start + 4] == 0x66, bytes[start + 5] == 0x74, bytes[start + 6] == 0x79, bytes[start + 7] == 0x70 { return .mp4 }
+        }
+        if bytes.count >= 8 {
+            var i = 4
+            while i + 4 <= bytes.count {
+                if bytes[i] == 0x66, bytes[i + 1] == 0x74, bytes[i + 2] == 0x79, bytes[i + 3] == 0x70 { return .mp4 }
+                i += 1
+            }
         }
         // MPEG 帧同步：11 位 1；layer bits == 00 为 ADTS AAC，否则 MP3 帧
-        if bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 {
-            let layer = (bytes[1] >> 1) & 0x03
-            return layer == 0 ? .aac : .mp3
+        var i = 0
+        while i + 1 < bytes.count {
+            if bytes[i] == 0xFF, (bytes[i + 1] & 0xE0) == 0xE0 {
+                let layer = (bytes[i + 1] >> 1) & 0x03
+                return layer == 0 ? .aac : .mp3
+            }
+            i += 1
         }
         return nil
     }
@@ -57,7 +74,9 @@ enum AudioResponsePolicy {
             .trimmingCharacters(in: .whitespaces)
             .lowercased()
         if type.hasPrefix("text/") { return false }
-        if type.hasPrefix("image/") || type.hasPrefix("video/") || type.hasPrefix("font/") { return false }
+        if type.hasPrefix("image/") || type.hasPrefix("font/") { return false }
+        // 阶段 C：阿里 OSS/夸克常把 .m4a/.m4b 标为 video/mp4（或 video/quicktime），放行这两种，其余 video/* 仍拒
+        if type.hasPrefix("video/") { return type == "video/mp4" || type == "video/quicktime" }
         if type.contains("json") || type.contains("xml") || type.contains("javascript") || type.contains("html") {
             return false
         }
@@ -73,7 +92,7 @@ enum AudioResponsePolicy {
     }
 
     static func shouldReresolve(status: Int) -> Bool {
-        status == 401 || status == 403 || status == 404
+        status == 401 || status == 403 || status == 404 || status == 412
     }
 
     /// 302 跨跳保头：Cookie / Referer / User-Agent 始终保留；Authorization 仅同 host 保留。

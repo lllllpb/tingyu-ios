@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 全屏播放器：封面、缓冲段进度条、倍速、睡眠倒计时 + 延长 10 分钟、书签、AirPlay、片头片尾/选集/更多弹层。
 @MainActor
@@ -59,7 +60,7 @@ struct PlayerView: View {
     private func topbar(_ p: ThemePalette) -> some View {
         HStack(spacing: 8) {
             roundButton("chevron.down", p, "收起播放器") {
-                router.closePlayer()
+                router.exitPlayerToShelf()
             }
             Spacer()
             Text("正在播放")
@@ -93,7 +94,43 @@ struct PlayerView: View {
 
     private var currentCoverURL: String? {
         guard let src = player.currentSource else { return nil }
+        var candidates = [player.currentDirId]
+        let trimmed = player.currentDirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == src.id {
+            candidates.append(src.id)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: src.id, dirId: candidate)),
+               !book.coverURL.isEmpty {
+                return book.coverURL
+            }
+        }
         return store.albumMeta(srcId: src.id, folderId: player.currentDirId)?.cover
+    }
+
+    /// 当前书库条目的「作者 · 演播」副标（与封面同一查找路径；旧 AlbumMeta 兜底）。
+    private var currentBookMeta: String? {
+        guard let src = player.currentSource else { return nil }
+        var candidates = [player.currentDirId]
+        let trimmed = player.currentDirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == src.id {
+            candidates.append(src.id)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: src.id, dirId: candidate)) {
+                var parts: [String] = []
+                if !book.author.isEmpty { parts.append(book.author) }
+                if !book.narrator.isEmpty { parts.append("演播 " + book.narrator) }
+                if !parts.isEmpty { return parts.joined(separator: " · ") }
+            }
+        }
+        if let meta = store.albumMeta(srcId: src.id, folderId: player.currentDirId) {
+            var parts: [String] = []
+            if !meta.author.isEmpty { parts.append(meta.author) }
+            if !meta.narrator.isEmpty { parts.append("演播 " + meta.narrator) }
+            if !parts.isEmpty { return parts.joined(separator: " · ") }
+        }
+        return nil
     }
 
     private func artSection(_ p: ThemePalette) -> some View {
@@ -119,12 +156,33 @@ struct PlayerView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(p.text2)
                 .lineLimit(1)
-            if !player.state.err.isEmpty {
-                Text(player.state.err)
+            if let meta = currentBookMeta {
+                Text(meta)
                     .font(.system(size: 12))
-                    .foregroundStyle(p.err)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 2)
+                    .foregroundStyle(p.text3)
+                    .lineLimit(1)
+            }
+            if !player.state.err.isEmpty {
+                VStack(spacing: 6) {
+                    Text(player.state.err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.err)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        UIPasteboard.general.string = env.log.dump()
+                        env.toasts.show("已复制诊断日志")
+                    } label: {
+                        Label("复制日志", systemImage: "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(p.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.accentTint))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制诊断日志")
+                }
+                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity)
@@ -260,7 +318,7 @@ struct PlayerView: View {
                     dragDownOffset = 0
                 }
                 if shouldClose {
-                    router.closePlayer()
+                    router.exitPlayerToShelf()
                 }
             }
     }

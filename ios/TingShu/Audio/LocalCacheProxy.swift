@@ -251,13 +251,40 @@ final class LocalCacheProxy {
 
     /// 阶段 A：发完响应后发送 TCP FIN 优雅收尾；直接 `cancel()` 会向对端发 RST，
     /// CoreMedia/AVPlayer 在 2 字节探针响应上收到 RST 极易直接判「资源不可用」。
+    /// 阶段 C：FIN 后短暂等待对端 EOF（约 200ms）再 cancel，避免 127.0.0.1 回环探针撞 RST。
     private func closeGracefully(_ connection: NWConnection) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                 continuation.resume()
             })
         }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = CloseOnce()
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { _, _, isComplete, error in
+                if isComplete || error != nil { once.finish(continuation) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+                once.finish(continuation)
+            }
+        }
         connection.cancel()
+    }
+
+    /// 保证 `closeGracefully` 的第二次 continuation 只 resume 一次（EOF / error / 200ms 超时竞态）。
+    private final class CloseOnce {
+        private let lock = NSLock()
+        private var done = false
+
+        func finish(_ continuation: CheckedContinuation<Void, Never>) {
+            lock.lock()
+            if done {
+                lock.unlock()
+                return
+            }
+            done = true
+            lock.unlock()
+            continuation.resume()
+        }
     }
 
     private func readRequestHead(_ connection: NWConnection) async throws -> String? {

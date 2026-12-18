@@ -27,7 +27,7 @@ final class AppEnvironment: ObservableObject {
         let store = AppStore(persistence: persistence, keychain: keychain)
         let cache = AudioCacheManager(root: AudioCacheManager.defaultRoot())
         let log = DiagnosticLog()
-        let quark = QuarkClient()
+        let quark = QuarkClient(log: log)
         let resolver = MediaResolver(quark: quark)
         let proxy = LocalCacheProxy(cache: cache, quark: quark, log: log)
         let sleepTimer = SleepTimerController()

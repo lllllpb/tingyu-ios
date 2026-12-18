@@ -655,8 +655,8 @@ struct MoreSheet: View {
                             player.playIndex(player.queueIndex, forceIntro: true)
                             dismiss()
                         }
-                        actionRow("返回目录", "chevron.left", p, "收起播放器") {
-                            router.closePlayer()
+                        actionRow("返回书架", "chevron.left", p, "收起播放器并回到主书架") {
+                            router.exitPlayerToShelf()
                             dismiss()
                         }
                     }

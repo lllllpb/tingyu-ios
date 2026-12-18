@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 底部悬浮迷你播放条：顶部进度细线 + 封面 + 标题/专辑 + 上一集/播放/下一集；点击展开播放器。
+/// 底部悬浮药丸迷你播放条（毛玻璃）：圆角封面 + 书名/当前集 + 选集/播放暂停/下一集；点击展开播放器。
 @MainActor
 struct MiniPlayerBar: View {
     @EnvironmentObject private var env: AppEnvironment
@@ -9,33 +9,27 @@ struct MiniPlayerBar: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.colorScheme) private var scheme
 
+    @State private var showChapters = false
+
     var body: some View {
         let p = Theme.palette(scheme)
         let st = player.state
         let ratio: Double = st.dur > 0 ? min(1, max(0, st.pos / st.dur)) : 0
         VStack(spacing: 0) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(p.line.opacity(0.6))
-                    Rectangle().fill(p.accent).frame(width: geo.size.width * ratio)
-                }
-            }
-            .frame(height: 2)
-
             HStack(spacing: 8) {
                 Button {
                     router.openPlayer()
                 } label: {
                     HStack(spacing: 10) {
-                        BookCoverView(title: coverTitle, coverURL: coverURL, cornerRadius: 8)
-                            .frame(width: 40, height: 40)
+                        BookCoverView(title: coverTitle, coverURL: coverURL, cornerRadius: 10)
+                            .frame(width: 42, height: 42)
                             .shadow(color: p.shadowSoft, radius: 4, x: 0, y: 2)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(st.title.isEmpty ? "未在播放" : st.title)
+                            Text(displayTitle)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(p.text)
                                 .lineLimit(1)
-                            Text(player.folderName.isEmpty ? "小小书房" : player.folderName)
+                            Text(episodeTitle)
                                 .font(.system(size: 11))
                                 .foregroundStyle(p.text3)
                                 .lineLimit(1)
@@ -45,8 +39,9 @@ struct MiniPlayerBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("展开播放器")
 
-                miniButton("backward.end.fill", p, 13) { player.previous() }
+                miniButton("list.bullet", p, "选集") { showChapters = true }
                 Button {
                     player.togglePlayPause()
                 } label: {
@@ -58,28 +53,71 @@ struct MiniPlayerBar: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(st.playing ? "暂停" : "播放")
-                miniButton("forward.end.fill", p, 13) { player.next() }
+                miniButton("forward.end.fill", p, "下一集") { player.next() }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(p.line.opacity(0.6))
+                    Capsule().fill(p.accent)
+                        .frame(width: geo.size.width * CGFloat(ratio))
+                }
+            }
+            .frame(height: 2)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 7)
         }
-        .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card.opacity(0.97)))
-        .clipShape(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous))
-        .shadow(color: p.shadowMini, radius: 18, x: 0, y: 8)
-        .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(p.line.opacity(0.8), lineWidth: 1))
+        .clipShape(Capsule())
+        .shadow(color: p.shadowMini, radius: 20, x: 0, y: 8)
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
+        .sheet(isPresented: $showChapters) {
+            ChaptersSheet()
+                .environmentObject(env)
+                .environmentObject(player)
+                .environmentObject(store)
+                .environmentObject(router)
+                .environmentObject(env.covers)
+        }
     }
 
-    private func miniButton(_ systemName: String, _ p: ThemePalette, _ size: CGFloat, action: @escaping () -> Void) -> some View {
+    private func miniButton(_ systemName: String, _ p: ThemePalette, _ hint: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(p.text)
                 .frame(width: 32, height: 40)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(hint)
+    }
+
+    private var displayTitle: String {
+        if let src = player.currentSource {
+            var candidates = [player.currentDirId]
+            let trimmed = player.currentDirId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == src.id {
+                candidates.append(src.id)
+            }
+            for candidate in candidates {
+                if let book = store.book(id: Book.makeId(sourceId: src.id, dirId: candidate)),
+                   !book.displayTitle.isEmpty {
+                    return book.displayTitle
+                }
+            }
+        }
+        if !player.folderName.isEmpty { return player.folderName }
+        return player.state.title.isEmpty ? "未在播放" : player.state.title
+    }
+
+    private var episodeTitle: String {
+        if !player.state.title.isEmpty { return player.state.title }
+        return player.folderName.isEmpty ? "小小书房" : player.folderName
     }
 
     private var coverTitle: String {
@@ -88,6 +126,17 @@ struct MiniPlayerBar: View {
 
     private var coverURL: String? {
         guard let src = player.currentSource else { return nil }
+        var candidates = [player.currentDirId]
+        let trimmed = player.currentDirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == src.id {
+            candidates.append(src.id)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: src.id, dirId: candidate)),
+               !book.coverURL.isEmpty {
+                return book.coverURL
+            }
+        }
         return store.albumMeta(srcId: src.id, folderId: player.currentDirId)?.cover
     }
 }

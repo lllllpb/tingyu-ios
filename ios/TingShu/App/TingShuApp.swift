@@ -48,6 +48,8 @@ struct RootView: View {
                         BrowseView(seed: seed).id(seed)
                     case .player:
                         PlayerView()
+                    case .bookDetail(let bookId):
+                        BookDetailView(bookId: bookId)
                     }
                 }
             }

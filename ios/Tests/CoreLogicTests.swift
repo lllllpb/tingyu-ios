@@ -864,11 +864,19 @@ final class CoreLogicTests: XCTestCase {
 
     private final class ProviderProbe: @unchecked Sendable {
         var directoryCalls = 0
+        var ximalayaCalls = 0
+        var qingtingCalls = 0
+        var wereadCalls = 0
+        var doubanCalls = 0
         var baikeCalls = 0
         var sogouCalls = 0
         var bingCalls = 0
         var queries: [String] = []
         var directoryURL: String?
+        var ximalayaHit: AudiobookHit?
+        var qingtingHit: AudiobookHit?
+        var wereadHit: AudiobookHit?
+        var doubanHit: AudiobookHit?
         var baikeHit: BaikeHit?
         var sogou: [String] = []
         var bing: [String] = []
@@ -879,6 +887,22 @@ final class CoreLogicTests: XCTestCase {
             directoryProvider: { [probe] _ in
                 probe.directoryCalls += 1
                 return probe.directoryURL
+            },
+            ximalayaLookup: { [probe] _ in
+                probe.ximalayaCalls += 1
+                return probe.ximalayaHit
+            },
+            qingtingLookup: { [probe] _ in
+                probe.qingtingCalls += 1
+                return probe.qingtingHit
+            },
+            wereadLookup: { [probe] _ in
+                probe.wereadCalls += 1
+                return probe.wereadHit
+            },
+            doubanLookup: { [probe] _ in
+                probe.doubanCalls += 1
+                return probe.doubanHit
             },
             baikeLookup: { [probe] _ in
                 probe.baikeCalls += 1
@@ -1062,7 +1086,11 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(o1.coverSource, .directory)
         XCTAssertEqual(o1.coverURL, "file:///tmp/local-cover.img")
         XCTAssertEqual(p1.directoryCalls, 1)
-        XCTAssertEqual(p1.baikeCalls, 0)
+        // 阶段 C：目录封面命中后仍继续补刮文本元数据（缺 author → 微信读书 → 百度百科）
+        XCTAssertEqual(p1.ximalayaCalls, 1)
+        XCTAssertEqual(p1.qingtingCalls, 1)
+        XCTAssertEqual(p1.wereadCalls, 1)
+        XCTAssertEqual(p1.baikeCalls, 1)
         XCTAssertEqual(p1.sogouCalls, 0)
         XCTAssertEqual(p1.bingCalls, 0)
 
@@ -1216,6 +1244,419 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(loaded?.coverSource, .baike)
         XCTAssertEqual(loaded?.coverLocked, true)
         XCTAssertEqual(loaded?.trackCount, 3)
+    }
+
+
+    // MARK: - 阶段 C：Set-Cookie / 412 / 前导填充 / 分卷归并 / 单本入库
+
+    func testQuarkMergeSetCookieOverwritesSameKeyAndAppendsNew() {
+        XCTAssertEqual(
+            QuarkParsing.mergeSetCookie(baseCookie: "a=1; __puus=old; b=2", setCookieHeaders: ["__puus=new; Path=/; HttpOnly"]),
+            "a=1; __puus=new; b=2"
+        )
+        XCTAssertEqual(
+            QuarkParsing.mergeSetCookie(baseCookie: "a=1", setCookieHeaders: ["__puus=n1; Path=/", "c=3; HttpOnly"]),
+            "a=1; __puus=n1; c=3"
+        )
+        // 合并字段（逗号分隔多条）不误切 Expires 里的日期逗号
+        let combined = "__puus=x; Expires=Wed, 21 Oct 2026 07:28:00 GMT, other=y; Path=/"
+        XCTAssertEqual(
+            QuarkParsing.mergeSetCookie(baseCookie: "a=1", setCookieHeaders: [combined]),
+            "a=1; __puus=x; other=y"
+        )
+        // 空值删除
+        XCTAssertEqual(QuarkParsing.mergeSetCookie(baseCookie: "a=1; b=2", setCookieHeaders: ["b=; Max-Age=0"]), "a=1")
+        XCTAssertEqual(QuarkParsing.mergeSetCookie(baseCookie: "a=1", setCookieHeaders: []), "a=1")
+    }
+
+    func test412AndVideoMp4AndPaddedMp3Policy() {
+        XCTAssertTrue(AudioResponsePolicy.shouldReresolve(status: 412))
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 412, contentType: nil, head: Data()), .failed(412))
+
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/mp4"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/mp4; codecs=mp4a.40.2"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("video/quicktime"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("video/webm"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("video/x-matroska"))
+
+        // 前导 0x00 填充后 ID3 / MPEG 帧同步仍可识别（扫描前 64 字节）
+        let paddedID3 = Data([0, 0, 0, 0]) + Data("ID3".utf8) + Data(repeating: 0, count: 16)
+        XCTAssertEqual(AudioMagic.sniff(paddedID3), .mp3)
+        let paddedMP3 = Data(repeating: 0, count: 12) + Data([0xFF, 0xFB, 0x90, 0x64]) + Data(repeating: 0, count: 16)
+        XCTAssertEqual(AudioMagic.sniff(paddedMP3), .mp3)
+        XCTAssertTrue(AudioMagic.isLikelyAudio(paddedMP3))
+        // 填充超过 64 字节仍拒绝；JSON 仍拒绝
+        XCTAssertNil(AudioMagic.sniff(Data(repeating: 0, count: 70) + Data([0xFF, 0xFB, 0x90, 0x64])))
+        XCTAssertNil(AudioMagic.sniff(Data("{\"status\":401}".utf8)))
+    }
+
+    func testVolumeDirectoryNameRecognition() {
+        for name in ["1-400", "401-800", "801-1200", "001~400", "第1-400集", "卷一", "卷1", "上", "中", "下", "上中下", "CD1", "Disc 1", "Part 1", "Vol.1"] {
+            XCTAssertTrue(LibraryScanner.isVolumeDirectoryName(name), "应为分卷: \(name)")
+        }
+        for name in ["我的26岁女房客", "音书", "有声", "凡人修仙传", "三体 第2季", "封面", "1"] {
+            XCTAssertFalse(LibraryScanner.isVolumeDirectoryName(name), "不应为分卷: \(name)")
+        }
+    }
+
+    func testLibraryScannerMergesVolumeSubdirsIntoParentBook() async {
+        let rootItems = [MediaItem(id: "d-nv", name: "我的26岁女房客", dir: true)]
+        let parentItems = [
+            MediaItem(id: "d-1", name: "1-400", dir: true),
+            MediaItem(id: "d-2", name: "401-800", dir: true),
+            MediaItem(id: "d-3", name: "801-1200", dir: true),
+            MediaItem(id: "img", name: "cover.jpg", dir: false, ext: "jpg")
+        ]
+        let tree: [String: [MediaItem]] = [
+            "": rootItems,
+            "d-nv": parentItems,
+            "d-1": [
+                MediaItem(id: "a1", name: "001.mp3", dir: false, size: 100, ext: "mp3"),
+                MediaItem(id: "a2", name: "002.mp3", dir: false, size: 100, ext: "mp3")
+            ],
+            "d-2": [
+                MediaItem(id: "b1", name: "401.mp3", dir: false, size: 200, ext: "mp3"),
+                MediaItem(id: "b2", name: "402.mp3", dir: false, size: 200, ext: "mp3")
+            ],
+            "d-3": [
+                MediaItem(id: "c1", name: "801.mp3", dir: false, size: 300, ext: "mp3")
+            ]
+        ]
+        let listing = FakeListing(tree: tree)
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let root = LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库")
+        let result = await LibraryScanner(listing: listing).scan(root: root, source: source)
+        XCTAssertEqual(result.books.count, 1)
+        let book = result.books[0]
+        XCTAssertEqual(book.folderName, "我的26岁女房客")
+        XCTAssertEqual(book.title, "我的26岁女房客")
+        XCTAssertEqual(book.dirId, "d-nv")
+        XCTAssertEqual(book.trackCount, 5)
+        XCTAssertEqual(book.totalSize, 900)
+        XCTAssertEqual(book.volumeDirs?.map { $0.name }, ["1-400", "401-800", "801-1200"])
+        XCTAssertEqual(book.volumeDirs?.map { $0.dirId }, ["d-1", "d-2", "d-3"])
+        XCTAssertEqual(book.volumeDirs?.map { $0.trackCount }, [2, 2, 1])
+        XCTAssertEqual(book.coverItemId, "img")
+        XCTAssertEqual(result.coverItems[book.id]?.id, "img")
+
+        // 分类目录（不同书名、非分卷命名）不得误并
+        let categoryTree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-cat", name: "有声", dir: true)],
+            "d-cat": [
+                MediaItem(id: "d-bookA", name: "书A", dir: true),
+                MediaItem(id: "d-bookB", name: "书B", dir: true)
+            ],
+            "d-bookA": [MediaItem(id: "x1", name: "1.mp3", dir: false, ext: "mp3")],
+            "d-bookB": [MediaItem(id: "y1", name: "1.mp3", dir: false, ext: "mp3")]
+        ]
+        let catResult = await LibraryScanner(listing: FakeListing(tree: categoryTree)).scan(root: LibraryRoot(id: "r2", sourceId: "s1", dirId: "", displayName: "分类"), source: source)
+        XCTAssertEqual(catResult.books.map { $0.folderName }, ["书A", "书B"])
+        XCTAssertTrue(catResult.books.allSatisfy { $0.volumeDirs == nil })
+    }
+
+    func testSingleImportRootIdPreservedAcrossFullRootScan() {
+        let singleRoot = LibraryScanner.singleRootId(sourceId: "s1", dirId: "d-nv")
+        XCTAssertTrue(singleRoot.hasPrefix("single-"))
+        XCTAssertNotEqual(singleRoot, LibraryScanner.singleRootId(sourceId: "s1", dirId: "d-other"))
+        let singleBook = Book(sourceId: "s1", rootId: singleRoot, dirId: "d-nv", folderName: "我的26岁女房客", title: "我的26岁女房客")
+        let fullRootBook = Book(sourceId: "s1", rootId: "r1", dirId: "d-other", folderName: "别的书", title: "别的书")
+        // 单本入库：只替换该 single root 下条目，现有书库保留
+        let afterSingle = LibraryScanner.merge(scanned: [singleBook], existing: [fullRootBook], rootId: singleRoot)
+        XCTAssertEqual(Set(afterSingle.map { $0.id }), Set(["s1|d-nv", "s1|d-other"]))
+        XCTAssertEqual(afterSingle.first { $0.id == "s1|d-nv" }?.rootId, singleRoot)
+        // 整库重扫：单本条目（不同 rootId 且不在扫描集合）不被误删
+        let afterFullScan = LibraryScanner.merge(scanned: [fullRootBook], existing: afterSingle, rootId: "r1")
+        XCTAssertNotNil(afterFullScan.first { $0.id == "s1|d-nv" })
+        XCTAssertEqual(afterFullScan.first { $0.id == "s1|d-nv" }?.rootId, singleRoot)
+        XCTAssertEqual(afterFullScan.first { $0.id == "s1|d-other" }?.rootId, "r1")
+        // 整库扫描再次扫到同一本书：仍保留单本独立 rootId（粘性）
+        var scannedSingleWithRoot = singleBook
+        scannedSingleWithRoot.rootId = "r1"
+        let afterOverlap = LibraryScanner.merge(scanned: [fullRootBook, scannedSingleWithRoot], existing: afterSingle, rootId: "r1")
+        XCTAssertEqual(afterOverlap.filter { $0.id == "s1|d-nv" }.count, 1)
+        XCTAssertEqual(afterOverlap.first { $0.id == "s1|d-nv" }?.rootId, singleRoot)
+    }
+
+    func testBookVolumeDirsDecodeBackwardCompatible() throws {
+        let legacyJSON = """
+        {"id":"s1|d1","sourceId":"s1","rootId":"r1","dirId":"d1","dirPath":"书","folderName":"书","title":"书","author":"","narrator":"","desc":"","coverURL":"","coverSource":"vector","trackCount":2,"totalSize":100,"discoveredAt":1,"scrapedAt":0,"coverLocked":false}
+        """
+        let decoded = try JSONDecoder().decode(Book.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decoded.volumeDirs)
+        var book = decoded
+        book.volumeDirs = [BookVolume(dirId: "d1", dirPath: "书/1-400", name: "1-400", trackCount: 2)]
+        let encoded = try JSONEncoder().encode(book)
+        let round = try JSONDecoder().decode(Book.self, from: encoded)
+        XCTAssertEqual(round.volumeDirs?.first?.name, "1-400")
+        XCTAssertEqual(round.volumeDirs?.first?.trackCount, 2)
+    }
+
+    // MARK: - 阶段 C（第 7 项）：有声书多源刮削
+
+    func testXimalayaParseAndSelectionScoring() {
+        let json = """
+        {"response":{"docs":[
+          {"title":"<em>我的26岁女房客</em> 点评","nickname":"解说君","intro":"x","cover_path":"//imagev2.xmcdn.com/a.jpg!op_type=3&columns=200","category_title":"文学","tracks":3,"play":999999,"is_finished":false,"score":9.9},
+          {"title":"<em>我的26岁女房客</em>","nickname":"小航","intro":"我是简介","cover_path":"https://imagev2.xmcdn.com/b.jpg!op_type=3","category_title":"都市","tracks":1250,"play":12000000,"is_finished":true,"score":9.5},
+          {"title":"我的26岁女房客 个人试听","nickname":"路人","intro":"y","cover_path":"","category_title":"","tracks":30,"play":50,"is_finished":false,"score":7}
+        ]}}
+        """
+        let hits = AudiobookScraper.parseXimalaya(Data(json.utf8))
+        XCTAssertEqual(hits.count, 3)
+        let hit = AudiobookScraper.selectXimalaya(hits, query: "我的26岁女房客")
+        XCTAssertEqual(hit?.title, "我的26岁女房客")
+        XCTAssertEqual(hit?.narrator, "小航")
+        XCTAssertEqual(hit?.desc, "我是简介")
+        XCTAssertEqual(hit?.category, "都市")
+        XCTAssertEqual(hit?.coverURL, "https://imagev2.xmcdn.com/b.jpg")
+        XCTAssertEqual(hit?.trackCount, 1250)
+        XCTAssertEqual(hit?.finished, true)
+        XCTAssertEqual(hit?.source, .ximalaya)
+        XCTAssertTrue(AudiobookScraper.isNoiseTitle("我的26岁女房客 点评"))
+        // 仅剩几集的个人小专辑不命中
+        let tiny = [AudiobookHit(source: .ximalaya, title: "我的26岁女房客", trackCount: 3)]
+        XCTAssertNil(AudiobookScraper.selectXimalaya(tiny, query: "我的26岁女房客"))
+    }
+
+    func testQingtingParseFiltersTypeAndCoverSuffix() {
+        let json = """
+        {"data":{"data":{"docs":[
+          {"type":"channel_ondemand","title":"大道朝天","podcaster":"声之优","description":"有声剧简介","cover":"//img.qingting.fm/a.jpg!200","program_count":690,"play_count":880000},
+          {"type":"user","title":"不该被收录","podcaster":"x","description":"","cover":""}
+        ]}}}
+        """
+        let hits = AudiobookScraper.parseQingting(Data(json.utf8))
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.title, "大道朝天")
+        XCTAssertEqual(hits.first?.narrator, "声之优")
+        XCTAssertEqual(hits.first?.desc, "有声剧简介")
+        XCTAssertEqual(hits.first?.coverURL, "https://img.qingting.fm/a.jpg")
+        XCTAssertEqual(hits.first?.trackCount, 690)
+        XCTAssertEqual(hits.first?.source, .qingting)
+    }
+
+    func testWereadParseAuthorFillAndMarketingTitleProtection() {
+        let json = """
+        {"books":[{"bookInfo":{"title":"我的26岁女房客","author":"超级大坦克科比","intro":"原著简介","cover":"https://cdn.weread.qq.com/weread/cover/1/s_abc.jpg"}}]}
+        """
+        let hits = AudiobookScraper.parseWeread(Data(json.utf8))
+        XCTAssertEqual(hits.first?.author, "超级大坦克科比")
+        XCTAssertEqual(hits.first?.coverURL, "https://cdn.weread.qq.com/weread/cover/1/t6_abc.jpg")
+        XCTAssertEqual(hits.first?.desc, "原著简介")
+
+        XCTAssertEqual(AudiobookScraper.cleanPlatformTitle("【免费】我的26岁女房客丨主播作品"), "我的26岁女房客")
+        XCTAssertEqual(AudiobookScraper.safeTitle(scraped: "【免费】我的26岁女房客丨主播作品", fallback: "我的26岁女房客"), "我的26岁女房客")
+        // 营销长标题与干净书名不同 → 保留干净书名，不被营销标题覆盖
+        XCTAssertEqual(AudiobookScraper.safeTitle(scraped: "【免费】限时特惠丨我的26岁女房客丨主播作品", fallback: "我的26岁女房客"), "我的26岁女房客")
+        XCTAssertEqual(AudiobookScraper.safeTitle(scraped: "大道朝天", fallback: "大道朝天"), "大道朝天")
+    }
+
+    func testAudiobookNormalizeCoverURL() {
+        XCTAssertEqual(AudiobookScraper.normalizeCoverURL("//a.xmcdn.com/x.jpg!op_type=3&columns=100"), "https://a.xmcdn.com/x.jpg")
+        XCTAssertEqual(AudiobookScraper.normalizeCoverURL("http://b.qingting.fm/y.jpg!200"), "https://b.qingting.fm/y.jpg")
+        XCTAssertEqual(AudiobookScraper.normalizeCoverURL("https://cdn.weread.qq.com/weread/cover/1/s_abc.jpg"), "https://cdn.weread.qq.com/weread/cover/1/t6_abc.jpg")
+        XCTAssertEqual(AudiobookScraper.normalizeCoverURL("not a url"), "")
+    }
+
+    func testCoverScraperAudiobookChainAndDirectoryCoverStillFillsText() async {
+        // 目录封面 + 喜马拉雅命中：封面锁定目录图，文本元数据补齐（不再整体跳过）
+        let p1 = ProviderProbe()
+        p1.directoryURL = "file:///tmp/local-cover.img"
+        p1.ximalayaHit = AudiobookHit(
+            source: .ximalaya, title: "我的26岁女房客", narrator: "小航", desc: "有声简介",
+            category: "都市", coverURL: "https://img.example.com/xm.jpg", trackCount: 1200
+        )
+        let o1 = await makeCoverScraper(p1).scrape(book: Book(sourceId: "s1", dirId: "d1", folderName: "我的26岁女房客", title: "我的26岁女房客"))
+        XCTAssertEqual(o1.coverSource, .directory)
+        XCTAssertEqual(o1.coverURL, "file:///tmp/local-cover.img")
+        XCTAssertEqual(o1.narrator, "小航")
+        XCTAssertEqual(o1.category, "都市")
+        XCTAssertEqual(o1.metaSource, "ximalaya")
+        XCTAssertEqual(p1.ximalayaCalls, 1)
+        XCTAssertEqual(p1.qingtingCalls, 0)
+        XCTAssertEqual(p1.wereadCalls, 1)
+        XCTAssertEqual(p1.doubanCalls, 1)
+        XCTAssertEqual(p1.baikeCalls, 1)
+        XCTAssertEqual(p1.sogouCalls, 0)
+        XCTAssertEqual(p1.bingCalls, 0)
+
+        // 喜马拉雅无命中 → 蜻蜓 FM；缺 author → 微信读书补原著作者；已有封面与作者 → 不再查百科
+        let p2 = ProviderProbe()
+        p2.qingtingHit = AudiobookHit(
+            source: .qingting, title: "大道朝天", narrator: "声之优", desc: "蜻蜓简介",
+            coverURL: "https://img.example.com/qt.jpg", trackCount: 690
+        )
+        p2.wereadHit = AudiobookHit(source: .weread, title: "大道朝天", author: "猫腻", coverURL: "https://img.example.com/wr.jpg")
+        let o2 = await makeCoverScraper(p2).scrape(book: Book(sourceId: "s1", dirId: "d2", folderName: "大道朝天", title: "大道朝天"))
+        XCTAssertEqual(o2.coverSource, .qingting)
+        XCTAssertEqual(o2.coverURL, "https://img.example.com/qt.jpg")
+        XCTAssertEqual(o2.narrator, "声之优")
+        XCTAssertEqual(o2.author, "猫腻")
+        XCTAssertEqual(o2.metaSource, "qingting")
+        XCTAssertEqual(p2.ximalayaCalls, 1)
+        XCTAssertEqual(p2.qingtingCalls, 1)
+        XCTAssertEqual(p2.wereadCalls, 1)
+        XCTAssertEqual(p2.doubanCalls, 0)
+        XCTAssertEqual(p2.baikeCalls, 0)
+        XCTAssertEqual(p2.sogouCalls, 0)
+        XCTAssertEqual(p2.bingCalls, 0)
+    }
+
+    func testBookAndAlbumMetaNewOptionalFieldsBackwardCompatible() throws {
+        let legacyBook = """
+        {"id":"s1|d1","sourceId":"s1","rootId":"r1","dirId":"d1","dirPath":"书","folderName":"书","title":"书","author":"","narrator":"","desc":"","coverURL":"","coverSource":"vector","trackCount":1,"totalSize":10,"discoveredAt":1,"scrapedAt":0,"coverLocked":false}
+        """
+        var book = try JSONDecoder().decode(Book.self, from: Data(legacyBook.utf8))
+        XCTAssertNil(book.category)
+        XCTAssertNil(book.metaSource)
+        XCTAssertNil(book.tags)
+        XCTAssertNil(book.isFinished)
+        book.category = "都市"
+        book.metaSource = "ximalaya"
+        book.tags = ["都市", "异能"]
+        book.isFinished = true
+        let round = try JSONDecoder().decode(Book.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(round.category, "都市")
+        XCTAssertEqual(round.metaSource, "ximalaya")
+        XCTAssertEqual(round.tags, ["都市", "异能"])
+        XCTAssertEqual(round.isFinished, true)
+        XCTAssertEqual(round.coverSource, .vector)
+
+        let legacyMeta = """
+        {"srcId":"s1","srcName":"源","id":"d1","path":"p","name":"书","title":"书","author":"","narrator":"","desc":"","cover":"","url":"","at":0}
+        """
+        var meta = try JSONDecoder().decode(AlbumMeta.self, from: Data(legacyMeta.utf8))
+        XCTAssertNil(meta.category)
+        XCTAssertNil(meta.metaSource)
+        XCTAssertNil(meta.tags)
+        XCTAssertNil(meta.isFinished)
+        meta.category = "都市"
+        meta.metaSource = "ximalaya"
+        meta.tags = ["都市"]
+        meta.isFinished = false
+        let metaRound = try JSONDecoder().decode(AlbumMeta.self, from: JSONEncoder().encode(meta))
+        XCTAssertEqual(metaRound.category, "都市")
+        XCTAssertEqual(metaRound.metaSource, "ximalaya")
+        XCTAssertEqual(metaRound.tags, ["都市"])
+        XCTAssertEqual(metaRound.isFinished, false)
+
+        XCTAssertEqual(CoverSource(rawValue: "ximalaya"), .ximalaya)
+        XCTAssertEqual(CoverSource(rawValue: "qingting"), .qingting)
+        XCTAssertEqual(CoverSource(rawValue: "weread"), .weread)
+        XCTAssertEqual(CoverSource(rawValue: "douban"), .douban)
+        XCTAssertEqual(CoverSource(rawValue: "baike"), .baike)
+        XCTAssertEqual(CoverSource.douban.displayName, "豆瓣读书")
+    }
+
+    func testXimalayaRevisionSearchParseDerivativePenaltyAndAuthor() {
+        // revision/search 形状：data.result.response.docs；is_finished 为数字（2=完结）
+        let json = """
+        {"ret":200,"data":{"result":{"response":{"docs":[
+          {"id":79232910,"title":"【官方续集】我的26岁女房客丨头陀渊工作室丨超级大坦克科比著丨爆笑都市","nickname":"头陀渊讲故事","intro":"官方续集正在更新中 作者：超级大坦克科比剧情梗概：简微出国后","cover_path":"//imagev2.xmcdn.com/a.jpeg!op_type=3&columns=290&rows=290","category_title":"有声书","tracks":1119,"play":781167571,"is_finished":2,"score":8.8},
+          {"id":85091511,"title":"我的26岁女房客丨爆笑都市爽文丨全文VIP免费","nickname":"大喇叭工作室","intro":"都市爽文","cover_path":"//imagev2.xmcdn.com/b.jpeg!op_type=3","category_title":"有声书","tracks":1016,"play":14139156,"is_finished":0,"score":0}
+        ]}}}}
+        """
+        let hits = AudiobookScraper.parseXimalaya(Data(json.utf8))
+        XCTAssertEqual(hits.count, 2)
+        XCTAssertEqual(hits.first?.albumId, "79232910")
+        XCTAssertEqual(hits.first?.finished, true)
+        XCTAssertEqual(hits.first?.author, "超级大坦克科比")
+        XCTAssertEqual(hits.first?.category, "有声书")
+        // 续集降权：查询正传时选非续集条目
+        let hit = AudiobookScraper.selectXimalaya(hits, query: "我的26岁女房客")
+        XCTAssertEqual(hit?.albumId, "85091511")
+        XCTAssertEqual(hit?.narrator, "大喇叭工作室")
+        XCTAssertTrue(AudiobookScraper.isDerivativeTitle("【官方续集】我的26岁女房客", query: "我的26岁女房客"))
+        XCTAssertFalse(AudiobookScraper.isDerivativeTitle("【官方续集】我的26岁女房客", query: "我的26岁女房客 续集"))
+    }
+
+    func testXimalayaAlbumDetailParsesHighResCoverTagsAndDesc() {
+        let json = """
+        {"ret":200,"data":{"mainInfo":{"albumTitle":"我的26岁女房客","cover":"//imagev2.xmcdn.com/full.jpeg","shortIntro":"<p>正文简介</p>购买须知：本专辑每周更新。","richIntro":"<p>富文本简介</p>","crumbs":{"categoryTitle":"有声书"},"tags":[],"isFinished":2,"playCount":123456},"anchorInfo":{"anchorName":"头陀渊讲故事"}}}
+        """
+        let detail = AudiobookScraper.parseXimalayaAlbum(Data(json.utf8))
+        XCTAssertEqual(detail?.coverURL, "https://imagev2.xmcdn.com/full.jpeg")
+        XCTAssertEqual(detail?.narrator, "头陀渊讲故事")
+        XCTAssertEqual(detail?.category, "有声书")
+        XCTAssertEqual(detail?.finished, true)
+        XCTAssertEqual(detail?.desc, "正文简介")
+        XCTAssertEqual(detail?.title, "我的26岁女房客")
+
+        // 标签数组（字典或字符串）解析
+        let tagged = """
+        {"data":{"mainInfo":{"albumTitle":"书","cover":"//a.xmcdn.com/c.jpg","shortIntro":"s","tags":[{"tagName":"都市"},{"name":"爽文"},"多人剧"],"isFinished":0},"anchorInfo":{"anchorName":"主播"}}}
+        """
+        XCTAssertEqual(AudiobookScraper.parseXimalayaAlbum(Data(tagged.utf8))?.tags, ["都市", "爽文", "多人剧"])
+        XCTAssertEqual(AudiobookScraper.parseXimalayaAlbum(Data(tagged.utf8))?.finished, false)
+
+        // 详情合并：用高清封面/标签/完结状态覆盖搜索摘要，保留集数
+        let base = AudiobookHit(source: .ximalaya, title: "我的26岁女房客", desc: "旧简介", coverURL: "https://img/thumb.jpeg", trackCount: 1016, albumId: "1")
+        let merged = AudiobookScraper.mergeXimalayaDetail(base, AudiobookHit(source: .ximalaya, title: "我的26岁女房客", narrator: "头陀渊", desc: "新简介", category: "有声书", coverURL: "https://imagev2.xmcdn.com/full.jpeg", finished: true, tags: ["都市"]))
+        XCTAssertEqual(merged.coverURL, "https://imagev2.xmcdn.com/full.jpeg")
+        XCTAssertEqual(merged.desc, "新简介")
+        XCTAssertEqual(merged.narrator, "头陀渊")
+        XCTAssertEqual(merged.tags, ["都市"])
+        XCTAssertEqual(merged.finished, true)
+        XCTAssertEqual(merged.trackCount, 1016)
+        XCTAssertEqual(merged.albumId, "1")
+    }
+
+    func testDoubanParseAuthorAndCover() {
+        let json = """
+        [{"url":"https://book.douban.com/subject/26930726/","pic":"https://img3.doubanio.com/view/subject/s/public/s29203200.jpg","title":"天空的城1","year":"2017","author_name":"超级大坦克科比","id":"26930726","type":"b"}]
+        """
+        let hits = AudiobookScraper.parseDouban(Data(json.utf8))
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.source, .douban)
+        XCTAssertEqual(hits.first?.author, "超级大坦克科比")
+        XCTAssertEqual(hits.first?.coverURL, "https://img3.doubanio.com/view/subject/s/public/s29203200.jpg")
+        let hit = AudiobookScraper.selectDouban(hits, query: "我的26岁女房客")
+        XCTAssertEqual(hit?.author, "超级大坦克科比")
+        // 无作者无封面的条目被过滤
+        XCTAssertNil(AudiobookScraper.selectDouban([AudiobookHit(source: .douban, title: "空条目")], query: "x"))
+    }
+
+    func testCleanDescTrimsMarketingTailAndAuthorExtraction() {
+        let desc = AudiobookScraper.cleanDesc("<p>一段好听的故事。</p>购买须知：每周更新，严禁转载。")
+        XCTAssertEqual(desc, "一段好听的故事。")
+        XCTAssertEqual(AudiobookScraper.extractAuthor(title: "我的26岁女房客丨头陀渊工作室丨超级大坦克科比著丨爆笑都市", intro: ""), "超级大坦克科比")
+        XCTAssertEqual(AudiobookScraper.extractAuthor(title: "某书", intro: "作者：猫腻 简介：这是一个故事"), "猫腻")
+        XCTAssertEqual(AudiobookScraper.extractAuthor(title: "大道朝天", intro: "猫腻著，精彩玄幻"), "猫腻")
+        XCTAssertEqual(AudiobookScraper.extractAuthor(title: "无作者信息", intro: "随便写写"), "")
+    }
+
+    func testCoverScraperDoubanFillsAuthorAfterWereadMiss() async {
+        let probe = ProviderProbe()
+        probe.qingtingHit = AudiobookHit(
+            source: .qingting, title: "我的26岁女房客", narrator: "小航", desc: "蜻蜓简介",
+            coverURL: "https://img.example.com/qt.jpg", trackCount: 1000
+        )
+        probe.doubanHit = AudiobookHit(source: .douban, title: "天空的城1", author: "超级大坦克科比")
+        let outcome = await makeCoverScraper(probe).scrape(book: Book(sourceId: "s1", dirId: "d3", folderName: "我的26岁女房客", title: "我的26岁女房客"))
+        XCTAssertEqual(outcome.coverSource, .qingting)
+        XCTAssertEqual(outcome.narrator, "小航")
+        XCTAssertEqual(outcome.author, "超级大坦克科比")
+        XCTAssertEqual(outcome.metaSource, "qingting")
+        XCTAssertEqual(probe.ximalayaCalls, 1)
+        XCTAssertEqual(probe.qingtingCalls, 1)
+        XCTAssertEqual(probe.wereadCalls, 1)
+        XCTAssertEqual(probe.doubanCalls, 1)
+        XCTAssertEqual(probe.baikeCalls, 0)
+        XCTAssertEqual(probe.sogouCalls, 0)
+    }
+
+    func testCoverScraperPassesThroughTagsAndFinished() async {
+        let probe = ProviderProbe()
+        probe.ximalayaHit = AudiobookHit(
+            source: .ximalaya, title: "大道朝天", author: "猫腻", narrator: "声之优", desc: "简介",
+            category: "有声书", coverURL: "https://img.example.com/xm.jpg", trackCount: 1009,
+            finished: true, tags: ["玄幻", "修仙"]
+        )
+        let outcome = await makeCoverScraper(probe).scrape(book: Book(sourceId: "s1", dirId: "d4", folderName: "大道朝天", title: "大道朝天"))
+        XCTAssertEqual(outcome.tags, ["玄幻", "修仙"])
+        XCTAssertEqual(outcome.isFinished, true)
+        XCTAssertEqual(outcome.author, "猫腻")
+        XCTAssertEqual(outcome.category, "有声书")
     }
 
 }

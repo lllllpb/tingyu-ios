@@ -3,25 +3,32 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// 四级封面链的产出（同时携带百度百科回填的 title/author/desc）。
+/// 有声书多源刮削产出（封面 + 文本元数据：作者 / 演播 / 简介 / 分类 / 来源）。
 struct CoverScrapeOutcome: Equatable, Sendable {
     var coverURL: String = ""
     var coverSource: CoverSource = .vector
     var title: String?
     var author: String?
+    var narrator: String?
     var desc: String?
+    var category: String?
+    var metaSource: String?
+    var tags: [String]?
+    var isFinished: Bool?
     var url: String?
     var matchedQuery: String?
     var baikeHit: Bool = false
 }
 
-/// 严格四级封面降级（命中即停，单步超时 ≤ 8s，失败静默降级）：
-/// 1. 目录内自带封面（directory，扫描捕获的同目录图片，落本地缓存避免死链）
-/// 2. 百度百科（baike，同时回填 title/author/desc）
-/// 3. 搜狗图片 → 必应图片（sogou → bing，仅 1、2 均无图时按「<清洗书名> 小说封面」抓图）
-/// 4. 矢量书封（vector，无图/离线由 BookCoverView 渲染）
+/// 有声书刮削链（单步超时 ≤ 8s，失败静默降级）：
+/// 1. 目录内自带封面（directory）；即便命中仍继续补刮文本元数据
+/// 2. 有声书主链：喜马拉雅 → 蜻蜓 FM（演播 / 简介 / 分类 / 标签 / 高清方封）
+/// 3. 缺原著作者或缺封面时：微信读书 → 豆瓣读书 → 百度百科
+/// 4. 封面兜底：搜狗 → 必应 → 矢量书封
 final class CoverScraper: @unchecked Sendable {
     static let stepTimeout: TimeInterval = 8
+    /// 有声书接口单步超时（≤ 6s）
+    static let metaTimeout: TimeInterval = 6
 
     /// 专用无 Cookie 会话：禁系统 Cookie 托管，重定向由 HTTPRedirectDelegate 保留 UA/Referer/Cookie（跨 host 剥离 Authorization）。
     static let netSession: URLSession = {
@@ -34,6 +41,10 @@ final class CoverScraper: @unchecked Sendable {
     }()
 
     let directoryProvider: @Sendable (Book) async -> String?
+    let ximalayaLookup: @Sendable ([String]) async -> AudiobookHit?
+    let qingtingLookup: @Sendable ([String]) async -> AudiobookHit?
+    let wereadLookup: @Sendable ([String]) async -> AudiobookHit?
+    let doubanLookup: @Sendable ([String]) async -> AudiobookHit?
     let baikeLookup: @Sendable ([String]) async -> BaikeHit?
     let sogouSearch: @Sendable (String) async -> [String]?
     let bingSearch: @Sendable (String) async -> [String]?
@@ -41,11 +52,28 @@ final class CoverScraper: @unchecked Sendable {
     /// 生产默认依赖；单测可完整注入（不触发任何网络）。
     init(
         directoryProvider: (@Sendable (Book) async -> String?)? = nil,
+        ximalayaLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
+        qingtingLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
+        wereadLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
+        doubanLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
         baikeLookup: (@Sendable ([String]) async -> BaikeHit?)? = nil,
         sogouSearch: (@Sendable (String) async -> [String]?)? = nil,
         bingSearch: (@Sendable (String) async -> [String]?)? = nil
     ) {
         self.directoryProvider = directoryProvider ?? { _ in nil }
+        let audiobook = AudiobookScraper(timeout: Self.metaTimeout)
+        self.ximalayaLookup = ximalayaLookup ?? { candidates in
+            await audiobook.searchXimalaya(candidates: candidates)
+        }
+        self.qingtingLookup = qingtingLookup ?? { candidates in
+            await audiobook.searchQingting(candidates: candidates)
+        }
+        self.wereadLookup = wereadLookup ?? { candidates in
+            await audiobook.lookupWeread(candidates: candidates)
+        }
+        self.doubanLookup = doubanLookup ?? { candidates in
+            await audiobook.searchDouban(candidates: candidates)
+        }
         let baike = BaikeScraper(timeout: Self.stepTimeout)
         self.baikeLookup = baikeLookup ?? { candidates in
             await baike.scrapeWithCandidates(candidates)
@@ -64,56 +92,118 @@ final class CoverScraper: @unchecked Sendable {
                 coverURL: book.coverURL,
                 coverSource: book.coverSource,
                 title: book.title,
-                author: book.author,
-                desc: book.desc
+                author: book.author.isEmpty ? nil : book.author,
+                narrator: book.narrator.isEmpty ? nil : book.narrator,
+                desc: book.desc.isEmpty ? nil : book.desc,
+                category: book.category,
+                metaSource: book.metaSource,
+                tags: book.tags,
+                isFinished: book.isFinished
             )
-        }
-
-        // 1) 目录内自带封面
-        if let directoryURL = await limited(Self.stepTimeout, { await self.directoryProvider(book) }),
-           Self.isValidCoverURL(directoryURL) {
-            return CoverScrapeOutcome(coverURL: directoryURL, coverSource: .directory)
         }
 
         let cleaned = ScrapeNaming.cleanBookTitle(book.folderName.isEmpty ? book.title : book.folderName)
         let candidates = Self.candidates(cleaned: cleaned, folderName: book.folderName, override: override)
         var outcome = CoverScrapeOutcome()
 
-        // 2) 百度百科
-        if let hit = await limited(Self.stepTimeout, { await self.baikeLookup(candidates) }) {
+        // 1) 目录内自带封面（锁定封面，但继续补刮文本元数据）
+        if let directoryURL = await limited(Self.stepTimeout, { await self.directoryProvider(book) }),
+           Self.isValidCoverURL(directoryURL) {
+            outcome.coverURL = directoryURL
+            outcome.coverSource = .directory
+        }
+
+        // 2) 有声书主链：喜马拉雅 → 蜻蜓 FM
+        if let hit = await limited(Self.metaTimeout, { await self.ximalayaLookup(candidates) }) {
+            applyAudiobook(hit, to: &outcome)
+        } else if let hit = await limited(Self.metaTimeout, { await self.qingtingLookup(candidates) }) {
+            applyAudiobook(hit, to: &outcome)
+        }
+
+        // 3) 缺原著作者 / 缺封面：微信读书 → 豆瓣读书 → 百度百科
+        if needsTextFill(outcome),
+           let weread = await limited(Self.metaTimeout, { await self.wereadLookup(candidates) }) {
+            if outcome.author?.isEmpty ?? true, let a = Self.nonEmpty(weread.author) { outcome.author = a }
+            if outcome.desc?.isEmpty ?? true, let d = Self.nonEmpty(weread.desc) { outcome.desc = d }
+            if outcome.coverURL.isEmpty, Self.isValidRemoteURL(weread.coverURL) {
+                outcome.coverURL = weread.coverURL
+                outcome.coverSource = .weread
+            }
+            if outcome.metaSource == nil { outcome.metaSource = weread.source.rawValue }
+            if outcome.matchedQuery == nil, !weread.query.isEmpty { outcome.matchedQuery = weread.query }
+        }
+        if needsTextFill(outcome),
+           let hit = await limited(Self.metaTimeout, { await self.doubanLookup(candidates) }) {
+            if outcome.author?.isEmpty ?? true, let a = Self.nonEmpty(hit.author) { outcome.author = a }
+            if outcome.desc?.isEmpty ?? true, let d = Self.nonEmpty(hit.desc) { outcome.desc = d }
+            if outcome.coverURL.isEmpty, Self.isValidRemoteURL(hit.coverURL) {
+                outcome.coverURL = hit.coverURL
+                outcome.coverSource = .douban
+            }
+            if outcome.metaSource == nil { outcome.metaSource = hit.source.rawValue }
+            if outcome.matchedQuery == nil, !hit.query.isEmpty { outcome.matchedQuery = hit.query }
+        }
+        if needsTextFill(outcome),
+           let hit = await limited(Self.stepTimeout, { await self.baikeLookup(candidates) }) {
             outcome.baikeHit = true
-            outcome.title = hit.result.title
-            outcome.author = hit.result.author
-            outcome.desc = hit.result.desc
-            outcome.url = hit.result.url
+            if outcome.metaSource == nil { outcome.metaSource = CoverSource.baike.rawValue }
+            if let t = Self.nonEmpty(hit.result.title) { outcome.title = t }
+            if let a = Self.nonEmpty(hit.result.author) { outcome.author = a }
+            if outcome.desc?.isEmpty ?? true, let d = Self.nonEmpty(hit.result.desc) { outcome.desc = d }
+            if outcome.url == nil { outcome.url = hit.result.url }
             outcome.matchedQuery = hit.query
-            if Self.isValidRemoteURL(hit.result.cover) {
+            if outcome.coverURL.isEmpty, Self.isValidRemoteURL(hit.result.cover) {
                 outcome.coverURL = hit.result.cover
                 outcome.coverSource = .baike
-                return outcome
             }
         }
 
-        // 3) 搜狗图片 → 必应图片
-        let queryTitle = ScrapeNaming.cleanBookTitle(outcome.title?.isEmpty == false ? (outcome.title ?? cleaned) : cleaned)
-        let query = "\(queryTitle) 小说封面"
-        if let list = await limited(Self.stepTimeout, { await self.sogouSearch(query) }),
-           let url = Self.sanitizeImageURLs(list).first {
-            outcome.coverURL = url
-            outcome.coverSource = .sogou
-            return outcome
+        // 4) 封面兜底：搜狗 → 必应 → 矢量书封
+        if outcome.coverURL.isEmpty {
+            let queryTitle = ScrapeNaming.cleanBookTitle(outcome.title?.isEmpty == false ? (outcome.title ?? cleaned) : cleaned)
+            let query = "\(queryTitle) 小说封面"
+            if let list = await limited(Self.stepTimeout, { await self.sogouSearch(query) }),
+               let url = Self.sanitizeImageURLs(list).first {
+                outcome.coverURL = url
+                outcome.coverSource = .sogou
+                return outcome
+            }
+            if let list = await limited(Self.stepTimeout, { await self.bingSearch(query) }),
+               let url = Self.sanitizeImageURLs(list).first {
+                outcome.coverURL = url
+                outcome.coverSource = .bing
+                return outcome
+            }
+            outcome.coverURL = ""
+            outcome.coverSource = .vector
         }
-        if let list = await limited(Self.stepTimeout, { await self.bingSearch(query) }),
-           let url = Self.sanitizeImageURLs(list).first {
-            outcome.coverURL = url
-            outcome.coverSource = .bing
-            return outcome
-        }
-
-        // 4) 矢量书封
-        outcome.coverURL = ""
-        outcome.coverSource = .vector
         return outcome
+    }
+
+    private func applyAudiobook(_ hit: AudiobookHit, to outcome: inout CoverScrapeOutcome) {
+        if let n = Self.nonEmpty(hit.narrator) { outcome.narrator = n }
+        if outcome.author?.isEmpty ?? true, let a = Self.nonEmpty(hit.author) { outcome.author = a }
+        if outcome.desc?.isEmpty ?? true, let d = Self.nonEmpty(hit.desc) { outcome.desc = d }
+        if let c = Self.nonEmpty(hit.category) { outcome.category = c }
+        if !hit.tags.isEmpty { outcome.tags = hit.tags }
+        if let finished = hit.finished { outcome.isFinished = finished }
+        if outcome.metaSource == nil { outcome.metaSource = hit.source.rawValue }
+        if outcome.matchedQuery == nil, !hit.query.isEmpty { outcome.matchedQuery = hit.query }
+        if outcome.coverURL.isEmpty, Self.isValidRemoteURL(hit.coverURL) {
+            outcome.coverURL = hit.coverURL
+            outcome.coverSource = hit.source
+        }
+    }
+
+    private func needsTextFill(_ outcome: CoverScrapeOutcome) -> Bool {
+        let author = outcome.author?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cover = outcome.coverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return author.isEmpty || cover.isEmpty
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let v = value?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return nil }
+        return v
     }
 
     // MARK: - 候选书名
