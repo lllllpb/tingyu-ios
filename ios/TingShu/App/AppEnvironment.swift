@@ -17,6 +17,7 @@ final class AppEnvironment: ObservableObject {
     let store: AppStore
     let backup: BackupManager
     let covers: CoverLoader
+    let chapterCache: BookChapterCache
     let library: LibraryService
     let toasts: ToastCenter
     let router: AppRouter
@@ -40,14 +41,16 @@ final class AppEnvironment: ObservableObject {
             sleepTimer: sleepTimer
         )
         let backup = BackupManager(store: store)
-        let covers = CoverLoader(cache: cache, log: log)
+        let covers = CoverLoader(cache: cache, log: log, supportRoot: persistence.root)
+        let chapterCache = BookChapterCache(root: BookChapterCache.defaultRoot())
         let library = LibraryService(
             store: store,
             resolver: resolver,
             covers: covers,
             cache: cache,
             log: log,
-            supportRoot: persistence.root
+            supportRoot: persistence.root,
+            chapterCache: chapterCache
         )
         let toasts = ToastCenter()
         let router = AppRouter()
@@ -62,6 +65,7 @@ final class AppEnvironment: ObservableObject {
         self.player = player
         self.backup = backup
         self.covers = covers
+        self.chapterCache = chapterCache
         self.library = library
         covers.bookmarkProvider = { store.sources.compactMap { $0.type == .local ? $0.bookmark : nil } }
         // 播放时静默刮削得到封面 → 让 CoverLoader 下载并落盘缓存（M2.3）

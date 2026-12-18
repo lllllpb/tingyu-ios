@@ -252,17 +252,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
         log.append("playIndex \(index + 1)/\(queue.count): \(item.name) start=\(String(format: "%.1f", startPos))s")
 
-        if item.needsTranscode {
-            let message = ".\(item.ext) 为非 iOS 原生格式，已识别入库，播放需后续扩展解码器（可先转码为 m4b/mp3）"
-            state.err = message
-            lastErrorMessage = message
-            state.prep = false
-            isBuffering = false
-            log.append("不支持的原生格式 ext=\(item.ext): \(item.name)")
-            onEvent?("error", ["msg": message])
-            return
-        }
-
         persistQueueSnapshot()
         store.addRecent(item: item, srcId: source.id, srcName: source.name, folder: folderName, dirId: currentDirId, dirPath: currentDirPath)
         // APK ensureCover：未刮过的专辑在播放时静默补一次封面，不阻塞起播
@@ -273,39 +262,67 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
     }
 
+    /// 阶段 E 三层播放路径：
+    /// ① 原生格式 → 直接 `AVPlayerBackend`（本地文件 / 代理 URL）；
+    /// ② `flv/f4a/f4v` → 缓存到磁盘 + `FLVAudioRemuxer` 解包成 `.remux.aac|mp3` 再走原生 `AVPlayerBackend`；
+    /// ③ 其它扩展格式 / 解包失败 / 缓存超时 → `VLCPlayerBackend` 兜底（播代理 URL 或本地文件）。
     private func resolveAndPlay(item: MediaItem, source: Source, startPos: Double, generation: Int) async {
         beginResolveBackgroundTask(generation: generation)
         defer { endResolveBackgroundTask(for: generation) }
+        let ext = item.ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = AudioCacheManager.cacheKey(title: item.name, sub: folderName)
         do {
             let resolved = try await resolver.resolve(source: source, item: item)
             guard generation == playGeneration else { return }
             currentResolved = resolved
 
-            let playbackURL: URL
             if resolved.isLocal {
                 // 真机：iCloud Drive / 外部目录必须先开启 security-scoped 访问，并持有到切歌 / stop()
                 if source.type == .local {
                     beginLocalAccess(source: source)
                 }
-                playbackURL = URL(fileURLWithPath: item.path)
-            } else {
-                let ref = makeResolveRef(source: source, item: item)
-                let registration = try proxy.register(
-                    url: resolved.url,
-                    headers: resolved.headers,
-                    title: item.name,
-                    sub: folderName,
-                    ext: item.ext,
-                    ref: ref
-                )
-                guard let url = URL(string: registration.url) else {
-                    throw CacheSessionError.noData
+                let localURL = URL(fileURLWithPath: item.path)
+                guard generation == playGeneration else { return }
+                currentLocalURL = localURL
+                if AudioExt.isFLVRemuxable(ext) {
+                    if let remuxed = await remuxLocalFLV(localURL: localURL, key: key, generation: generation) {
+                        currentLocalURL = remuxed
+                        loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend())
+                        return
+                    }
+                    guard generation == playGeneration else { return }
+                    log.append("flv.remux fallback → VLC local ext=\(ext)")
                 }
-                playbackURL = url
+                loadBackend(item: item, url: localURL, startPos: startPos, generation: generation)
+                return
             }
-            currentLocalURL = playbackURL
+
+            let ref = makeResolveRef(source: source, item: item)
+            let registration = try proxy.register(
+                url: resolved.url,
+                headers: resolved.headers,
+                title: item.name,
+                sub: folderName,
+                ext: item.ext,
+                ref: ref
+            )
+            guard let proxyURL = URL(string: registration.url) else {
+                throw CacheSessionError.noData
+            }
             guard generation == playGeneration else { return }
-            loadBackend(item: item, url: playbackURL, startPos: startPos, generation: generation)
+            currentLocalURL = proxyURL
+
+            if AudioExt.isFLVRemuxable(ext) {
+                if let remuxed = await remuxRemoteFLV(item: item, resolved: resolved, ref: ref, key: key, generation: generation) {
+                    guard generation == playGeneration else { return }
+                    currentLocalURL = remuxed
+                    loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend())
+                    return
+                }
+                guard generation == playGeneration else { return }
+                log.append("flv.remux fallback → VLC proxy ext=\(ext)")
+            }
+            loadBackend(item: item, url: proxyURL, startPos: startPos, generation: generation)
         } catch {
             guard generation == playGeneration else { return }
             let message = error.localizedDescription
@@ -314,6 +331,82 @@ final class AudioPlayerController: NSObject, ObservableObject {
             // 阶段 A：解析失败同样进入重试阶梯（不能只写 UI 状态后卡死）
             handleFailure(message, generation: generation)
         }
+    }
+
+    // MARK: - FLV 解包（阶段 E）
+
+    private static let remuxWaitTimeout: TimeInterval = 45
+
+    /// 本地 FLV 直接解包成 `.remux.aac|mp3`（写缓存目录，供原生 AVPlayer 播放）。
+    private func remuxLocalFLV(localURL: URL, key: String, generation: Int) async -> URL? {
+        do {
+            let result = try FLVAudioRemuxer.remuxFile(input: localURL, outputDir: cache.audioDir, baseName: key)
+            guard generation == playGeneration else { return nil }
+            log.append("flv.remux ok key=\(key.prefix(8)) ext=\(result.ext) → AVPlayer")
+            return result.url
+        } catch {
+            log.append("flv.remux local failed key=\(key.prefix(8)) reason=\(error)")
+            return nil
+        }
+    }
+
+    /// 已完成缓存的 `.dat` + `.size` → 解包伴随文件；未缓存完整返回 nil。
+    private func remuxFromCache(key: String, generation: Int) async -> URL? {
+        let input = cache.audioFile(key: key)
+        let expected = cache.savedSize(key: key)
+        let actual = cache.cachedAudioSize(key: key)
+        guard expected > 0, actual >= expected else { return nil }
+        if let existing = existingRemuxFile(key: key) {
+            return existing
+        }
+        do {
+            let result = try FLVAudioRemuxer.remuxFile(input: input, outputDir: cache.audioDir, baseName: key)
+            guard generation == playGeneration else { return nil }
+            log.append("flv.remux ok key=\(key.prefix(8)) ext=\(result.ext) → AVPlayer")
+            return result.url
+        } catch {
+            log.append("flv.remux failed key=\(key.prefix(8)) reason=\(error)")
+            return nil
+        }
+    }
+
+    /// 已有解包伴随文件（上次播放 / preload 预解包）直接复用，避免重复解析。
+    private func existingRemuxFile(key: String) -> URL? {
+        for ext in ["aac", "mp3"] {
+            let url = cache.remuxFile(key: key, ext: ext)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? NSNumber, size.int64Value > 0 {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private func remuxRemoteFLV(
+        item: MediaItem,
+        resolved: ResolvedMedia,
+        ref: ResolveRef,
+        key: String,
+        generation: Int
+    ) async -> URL? {
+        if let cached = await remuxFromCache(key: key, generation: generation) {
+            return cached
+        }
+        let done = await proxy.warmAndWait(
+            title: item.name,
+            sub: folderName,
+            url: resolved.url,
+            headers: resolved.headers,
+            ext: item.ext,
+            ref: ref,
+            timeout: Self.remuxWaitTimeout
+        )
+        guard generation == playGeneration else { return nil }
+        guard done else {
+            log.append("flv.remux cache_timeout key=\(key.prefix(8)) → VLC")
+            return nil
+        }
+        return await remuxFromCache(key: key, generation: generation)
     }
 
     // MARK: - 后台解析保活 / 静默补封面（M2.3）
@@ -402,12 +495,12 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
     }
 
-    private func loadBackend(item: MediaItem, url: URL, startPos: Double, generation: Int) {
+    private func loadBackend(item: MediaItem, url: URL, startPos: Double, generation: Int, backend backendOverride: AudioBackend? = nil) {
         let token = UUID()
         backendToken = token
         backend?.stop()
 
-        let b = AudioBackendFactory.make(ext: item.ext)
+        let b = backendOverride ?? AudioBackendFactory.make(ext: item.ext)
         b.onReady = { [weak self] in
             Task { @MainActor in self?.handleReady(token: token, generation: generation) }
         }
@@ -778,19 +871,36 @@ final class AudioPlayerController: NSObject, ObservableObject {
         let nextIndex = queueIndex + 1
         guard nextIndex < queue.count else { return }
         let nextItem = queue[nextIndex]
-        if nextItem.needsTranscode { return }
+        // 阶段 E：扩展格式同样预取；下一集为 flv/f4a/f4v 时后台预缓存并顺手预解包，连播 0ms 切集
         Task { [weak self] in
             guard let self else { return }
             guard let resolved = try? await self.resolver.resolve(source: source, item: nextItem) else { return }
             await self.proxy.prefetch(url: resolved.url, headers: resolved.headers)
-            await self.proxy.warm(
-                title: nextItem.name,
-                sub: self.folderName,
-                url: resolved.url,
-                headers: resolved.headers,
-                ext: nextItem.ext,
-                ref: self.makeResolveRef(source: source, item: nextItem)
-            )
+            let ref = self.makeResolveRef(source: source, item: nextItem)
+            if AudioExt.isFLVRemuxable(nextItem.ext) {
+                let done = await self.proxy.warmAndWait(
+                    title: nextItem.name,
+                    sub: self.folderName,
+                    url: resolved.url,
+                    headers: resolved.headers,
+                    ext: nextItem.ext,
+                    ref: ref,
+                    timeout: Self.remuxWaitTimeout
+                )
+                if done {
+                    let key = AudioCacheManager.cacheKey(title: nextItem.name, sub: self.folderName)
+                    _ = await self.remuxFromCache(key: key, generation: self.playGeneration)
+                }
+            } else {
+                await self.proxy.warm(
+                    title: nextItem.name,
+                    sub: self.folderName,
+                    url: resolved.url,
+                    headers: resolved.headers,
+                    ext: nextItem.ext,
+                    ref: ref
+                )
+            }
         }
     }
 

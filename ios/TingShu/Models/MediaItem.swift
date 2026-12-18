@@ -26,6 +26,13 @@ enum AudioExt {
     static func isNativelyPlayable(_ ext: String) -> Bool {
         native.contains(ext.lowercased())
     }
+
+    /// 阶段 E：纯 Swift FLV 解包后可复用原生 AVPlayer 的扩展（f4a / f4v 同为 FLV 容器）。
+    static let flvRemuxable: Set<String> = ["flv", "f4a", "f4v"]
+
+    static func isFLVRemuxable(_ ext: String) -> Bool {
+        flvRemuxable.contains(ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
 }
 
 /// 列表条目：夸克 / WebDAV / 本地三种来源统一成同一形状。

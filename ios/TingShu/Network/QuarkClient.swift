@@ -142,14 +142,58 @@ final class QuarkClient {
     }
 
     /// 夸克根/目录全量：200 条一页，最多翻 100 页（Api.listAll）。
+    /// 阶段 E：第一页拿到 `total > 200` 后 4 路并发拉取其余页并按页序合并；`total <= 0` 保留原串行翻页。
     func listAll(fid: String, cookie: String) async throws -> [MediaItem] {
-        var all: [MediaItem] = []
-        for page in 1...100 {
-            let result = try await list(fid: fid, cookie: cookie, page: page, size: 200)
-            all.append(contentsOf: result.items)
-            if result.items.count < 200 { break }
+        let pageSize = 200
+        let first = try await list(fid: fid, cookie: cookie, page: 1, size: pageSize)
+        switch QuarkPagePlanner.plan(total: first.total, pageSize: pageSize, firstCount: first.items.count) {
+        case .none:
+            return first.items
+        case .concurrent(let pages):
+            guard let totalPages = pages.last else { return first.items }
+            let results = try await listPagesConcurrently(fid: fid, cookie: cookie, pages: pages, size: pageSize)
+            return QuarkPagePlanner.merge(pageSize: pageSize, first: first.items, pages: results, totalPages: totalPages)
+        case .serial:
+            var all = first.items
+            for page in 2...QuarkPagePlanner.maxPages {
+                let result = try await list(fid: fid, cookie: cookie, page: page, size: pageSize)
+                if result.items.isEmpty { break }
+                all.append(contentsOf: result.items)
+                if result.items.count < pageSize { break }
+            }
+            return all
         }
-        return all
+    }
+
+    /// 并发拉取指定页（最多 4 路）；结果按页码返回，由 `QuarkPagePlanner.merge` 还原页序。
+    private func listPagesConcurrently(fid: String, cookie: String, pages: [Int], size: Int) async throws -> [Int: [MediaItem]] {
+        try await withThrowingTaskGroup(of: (Int, [MediaItem]).self) { group in
+            var results: [Int: [MediaItem]] = [:]
+            var next = 0
+            var inFlight = 0
+            let limit = QuarkPagePlanner.defaultConcurrency
+            while next < pages.count && inFlight < limit {
+                let page = pages[next]
+                next += 1
+                inFlight += 1
+                group.addTask { [self] in
+                    let result = try await self.list(fid: fid, cookie: cookie, page: page, size: size)
+                    return (page, result.items)
+                }
+            }
+            while let (page, items) = try await group.next() {
+                results[page] = items
+                if next < pages.count {
+                    let page = pages[next]
+                    next += 1
+                    group.addTask { [self] in
+                        let result = try await self.list(fid: fid, cookie: cookie, page: page, size: size)
+                        return (page, result.items)
+                    }
+                }
+            }
+            return results
+        }
     }
 
     // MARK: - 解析直链
@@ -345,6 +389,50 @@ final class QuarkClient {
     }
 
     // MARK: - 测活（添来源前先测）
+
+    // MARK: - 分页规划（纯逻辑，可 Linux 单测）
+
+    enum QuarkPagePlanner {
+        enum Plan: Equatable {
+            case none
+            case concurrent(pages: [Int])
+            case serial
+        }
+
+        static let maxPages = 100
+        static let defaultConcurrency = 4
+
+        /// 第一页返回后决定后续页策略：
+        /// - `total > pageSize`：并发拉取 `2...totalPages`（按页序合并）；
+        /// - `total <= 0`：总数未知，第一页满页才保留原串行翻页；
+        /// - `0 < total <= pageSize`：已拿全，不再翻页。
+        static func plan(total: Int, pageSize: Int = 200, firstCount: Int) -> Plan {
+            let size = max(1, pageSize)
+            if total > size {
+                let totalPages = min(maxPages, (total + size - 1) / size)
+                if totalPages > 1 {
+                    return .concurrent(pages: Array(2...totalPages))
+                }
+                return .none
+            }
+            if total <= 0 {
+                return firstCount >= size ? .serial : .none
+            }
+            return .none
+        }
+
+        /// 按页序合并第一页与并发结果（缺页由调用方兜底）。
+        static func merge(pageSize: Int = 200, first: [MediaItem], pages: [Int: [MediaItem]], totalPages: Int) -> [MediaItem] {
+            var out = first
+            guard totalPages >= 2 else { return out }
+            for page in 2...totalPages {
+                if let items = pages[page] {
+                    out.append(contentsOf: items)
+                }
+            }
+            return out
+        }
+    }
 
     func check(cookie: String) async throws -> String {
         let root = try await list(fid: "0", cookie: cookie, page: 1, size: 50)

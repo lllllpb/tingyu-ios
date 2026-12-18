@@ -62,18 +62,50 @@ final class MediaResolver: @unchecked Sendable {
     /// 兼容父目录直属音频（试听/片头）与每卷向下 2 层子目录。
     func audioItems(forBook book: Book, source: Source) async throws -> [MediaItem] {
         if let volumes = book.volumeDirs, !volumes.isEmpty {
-            var out: [MediaItem] = []
             let parentDirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(book.dirId, sourceId: source.id))
-            let parentItems = try await listAll(source: source, dirId: parentDirId).items
-            out.append(contentsOf: MediaSorter.audioList(parentItems))
-            for volume in volumes {
-                out.append(contentsOf: try await collectAudio(source: source, dirId: volume.dirId, depth: 2))
-            }
+            // 阶段 E：父目录直属音频与各卷音频并发拉取（分卷最多 3 路），最后按原卷序拼接。
+            async let parentTask = listAll(source: source, dirId: parentDirId)
+            let volumeItems = try await collectVolumeAudio(source: source, volumes: volumes)
+            var out = MediaSorter.audioList(try await parentTask.items)
+            out.append(contentsOf: volumeItems)
             return out
         }
         let dirId = book.dirId == source.id ? "" : book.dirId
         let result = try await listAll(source: source, dirId: dirId)
         return MediaSorter.audioList(result.items)
+    }
+
+    /// 分卷书 3 路并发拉取各卷音频（按原卷序返回）。
+    private func collectVolumeAudio(source: Source, volumes: [BookVolume], maxConcurrent: Int = 3) async throws -> [MediaItem] {
+        var results = Array(repeating: [MediaItem](), count: volumes.count)
+        try await withThrowingTaskGroup(of: (Int, [MediaItem]).self) { group in
+            var next = 0
+            var inFlight = 0
+            let limit = max(1, maxConcurrent)
+            while next < volumes.count && inFlight < limit {
+                let index = next
+                let volume = volumes[index]
+                next += 1
+                inFlight += 1
+                group.addTask { [self] in
+                    let items = try await self.collectAudio(source: source, dirId: volume.dirId, depth: 2)
+                    return (index, items)
+                }
+            }
+            while let (index, items) = try await group.next() {
+                results[index] = items
+                if next < volumes.count {
+                    let i = next
+                    let volume = volumes[i]
+                    next += 1
+                    group.addTask { [self] in
+                        let items = try await self.collectAudio(source: source, dirId: volume.dirId, depth: 2)
+                        return (i, items)
+                    }
+                }
+            }
+        }
+        return results.flatMap { $0 }
     }
 
     /// 目录音频（当前层直属 + 向下至多 `depth` 层），镜像 LibraryScanner 分卷探测范围。

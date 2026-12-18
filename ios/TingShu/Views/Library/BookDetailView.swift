@@ -14,16 +14,15 @@ private enum BookDetailTab: String, CaseIterable {
     }
 }
 
-/// 阶段 C：书籍详情页（参照清爽玻璃态截图）。
-/// 顶部返回 + 右药丸（重新刮削 / 更多）；居中大圆角方封 + 粗体书名 + 副标 + 全宽「播放 / 继续播放」；
-/// 药丸分段（信息 | 章节 | 文件）：真实信息、合并分卷后的章节队列、网盘目录/分卷路径。
+/// 书籍详情页（阶段 C 参照清爽玻璃态截图；阶段 E 增加章节缓存 SWR / 上次播放自动定位 / 自定义封面）。
+/// 顶部返回 + 右药丸（重新刮削 / 更多）；居中大圆角方封（点击设自定义封面）+ 粗体书名 + 副标 + 全宽「继续播放 · 第 N 集」；
+/// 药丸分段（信息 | 章节 | 文件）：章节列表 `LazyVStack` + 预计算编号，仅可见行观察播放器，避免 0.5s 进度刷新拖垮主线程。
 @MainActor
 struct BookDetailView: View {
     let bookId: String
 
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var store: AppStore
-    @EnvironmentObject private var player: AudioPlayerController
     @EnvironmentObject private var router: AppRouter
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -36,21 +35,50 @@ struct BookDetailView: View {
     @State private var collapsed = false
     @State private var showRescrapeAlert = false
     @State private var rescrapeQuery = ""
+    @State private var resumePosition: BookResumePosition?
+    @State private var customCoverBook: Book?
+
+    /// 不直接观察播放器：避免 0.5s `state.pos` 刷新重算整页；播放状态交给轻量行视图 / 主按钮子视图观察。
+    private var player: AudioPlayerController { env.player }
 
     var body: some View {
         let p = Theme.palette(scheme)
         ZStack {
             p.bg.ignoresSafeArea()
             if let book = store.book(id: bookId) {
-                content(book, p)
+                ScrollViewReader { proxy in
+                    content(book, p, proxy: proxy)
+                        .refreshable {
+                            await reloadChapters(forceRefresh: true)
+                        }
+                        .task(id: bookId) {
+                            await reloadChapters(forceRefresh: false)
+                            await MainActor.run {
+                                focusResume(proxy, animated: false)
+                            }
+                        }
+                        .onChange(of: chapters.count) { _ in
+                            refreshResumePosition()
+                            focusResume(proxy, animated: true)
+                        }
+                        .onChange(of: sortDescending) { _ in
+                            focusResume(proxy, animated: true)
+                        }
+                        .onChange(of: tab) { newValue in
+                            if newValue == .chapters {
+                                focusResume(proxy, animated: false)
+                            }
+                        }
+                        .sheet(item: $customCoverBook) { target in
+                            CustomCoverSheet(book: target)
+                                .environmentObject(env)
+                        }
+                }
             } else {
                 missingView(p)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .task(id: bookId) {
-            await reloadChapters()
-        }
         .alert("改名重刮", isPresented: $showRescrapeAlert) {
             TextField("书名", text: $rescrapeQuery)
             Button("取消", role: .cancel) {}
@@ -65,13 +93,13 @@ struct BookDetailView: View {
         }
     }
 
-    private func content(_ book: Book, _ p: ThemePalette) -> some View {
+    private func content(_ book: Book, _ p: ThemePalette, proxy: ScrollViewProxy) -> some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
                 topBar(book, p)
                 coverSection(book, p)
                 tabSwitcher(p)
-                tabContent(book, p)
+                tabContent(book, p, proxy: proxy)
             }
             .padding(.horizontal, 18)
             .padding(.top, 6)
@@ -114,6 +142,11 @@ struct BookDetailView: View {
 
                 Menu {
                     Button {
+                        customCoverBook = book
+                    } label: {
+                        Label("自定义封面", systemImage: "photo")
+                    }
+                    Button {
                         beginRename(book)
                     } label: {
                         Label("改名重刮", systemImage: "pencil")
@@ -147,18 +180,33 @@ struct BookDetailView: View {
 
     private func coverSection(_ book: Book, _ p: ThemePalette) -> some View {
         VStack(spacing: 12) {
-            BookCoverView(
-                title: book.displayTitle,
-                coverURL: book.coverURL.isEmpty ? nil : book.coverURL,
-                cornerRadius: 22,
-                coverAspectRatio: 1
-            )
-            .frame(width: 188, height: 188)
-            .shadow(color: p.shadowBook, radius: 22, x: 0, y: 12)
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(p.line, lineWidth: 1)
-            )
+            Button {
+                customCoverBook = book
+            } label: {
+                BookCoverView(
+                    title: book.displayTitle,
+                    coverURL: book.coverURL.isEmpty ? nil : book.coverURL,
+                    cornerRadius: 22,
+                    coverAspectRatio: 1
+                )
+                .frame(width: 188, height: 188)
+                .shadow(color: p.shadowBook, radius: 22, x: 0, y: 12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(p.line, lineWidth: 1)
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.text)
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(p.card))
+                        .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                        .padding(8)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("自定义封面")
 
             VStack(spacing: 5) {
                 Text(book.displayTitle)
@@ -175,23 +223,13 @@ struct BookDetailView: View {
                 }
             }
 
-            Button {
+            BookPrimaryPlayButton(
+                book: book,
+                fallbackTitle: primaryFallbackTitle(book),
+                palette: p
+            ) {
                 primaryAction(book)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: primaryIcon(book))
-                        .font(.system(size: 13, weight: .bold))
-                    Text(primaryTitle(book))
-                        .font(.system(size: 15, weight: .semibold))
-                }
-                .foregroundStyle(p.text)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(Capsule().fill(p.card))
-                .overlay(Capsule().strokeBorder(p.line, lineWidth: 1))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(primaryTitle(book))
 
             Divider().overlay(p.line)
         }
@@ -205,26 +243,21 @@ struct BookDetailView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func primaryIcon(_ book: Book) -> String {
-        if isCurrentBook(book) && player.state.playing { return "pause.fill" }
-        return "play.fill"
-    }
-
-    private func primaryTitle(_ book: Book) -> String {
-        if isCurrentBook(book) {
-            return player.state.playing ? "暂停" : "继续播放"
-        }
-        if let q = store.queue, q.srcId == book.sourceId, q.dirId == book.dirId, !q.items.isEmpty {
-            return "继续播放"
-        }
-        return "播放"
-    }
-
     private func isCurrentBook(_ book: Book) -> Bool {
         guard player.currentSource?.id == book.sourceId else { return false }
         if player.folderName == book.folderName || player.folderName == book.displayTitle { return true }
         if let volumes = book.volumeDirs, volumes.contains(where: { $0.dirId == player.currentDirId }) { return true }
         return player.currentDirId == book.dirId
+    }
+
+    private func primaryFallbackTitle(_ book: Book) -> String {
+        if let pos = resumePosition, !isCurrentBook(book) {
+            return "继续播放 · 第 \(pos.index + 1) 集"
+        }
+        if !isCurrentBook(book), store.queue?.srcId == book.sourceId, !chapters.isEmpty {
+            return "继续播放"
+        }
+        return "播放"
     }
 
     // MARK: - 药丸分段控件
@@ -261,12 +294,12 @@ struct BookDetailView: View {
     }
 
     @ViewBuilder
-    private func tabContent(_ book: Book, _ p: ThemePalette) -> some View {
+    private func tabContent(_ book: Book, _ p: ThemePalette, proxy: ScrollViewProxy) -> some View {
         switch tab {
         case .info:
             infoTab(book, p)
         case .chapters:
-            chaptersTab(book, p)
+            chaptersTab(book, p, proxy: proxy)
         case .files:
             filesTab(book, p)
         }
@@ -388,15 +421,59 @@ struct BookDetailView: View {
         sortDescending ? Array(chapters.reversed()) : chapters
     }
 
-    private func chaptersTab(_ book: Book, _ p: ThemePalette) -> some View {
-        let ordered = orderedChapters
-        let visible = collapsed ? Array(ordered.prefix(6)) : ordered
+    private func displayIndex(forChapter index: Int, total: Int) -> Int {
+        sortDescending ? (total - 1 - index) : index
+    }
+
+    private func chapterIndex(forDisplay display: Int, total: Int) -> Int {
+        sortDescending ? (total - 1 - display) : display
+    }
+
+    private func chaptersTab(_ book: Book, _ p: ThemePalette, proxy: ScrollViewProxy) -> some View {
+        let total = chapters.count
+        let visibleCount = collapsed ? min(6, total) : total
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("章节 (\(chapters.count))")
+                Text("章节 (\(total))")
                     .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(p.text)
+                if chaptersLoading {
+                    ProgressView().scaleEffect(0.6)
+                }
                 Spacer(minLength: 0)
+
+                if resumePosition != nil, total > 0 {
+                    Button {
+                        focusResume(proxy, animated: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.to.line")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("定位上次")
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(p.accentTint))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("定位上次听到")
+                }
+
+                Button {
+                    Task { await reloadChapters(forceRefresh: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(p.text2)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(p.card))
+                        .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新章节")
+
                 Button {
                     sortDescending.toggle()
                 } label: {
@@ -440,10 +517,22 @@ struct BookDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 26)
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(visible.enumerated()), id: \.offset) { entry in
-                        chapterRow(entry.element, book: book, p: p)
-                        if entry.offset < visible.count - 1 {
+                LazyVStack(spacing: 0) {
+                    ForEach(0..<visibleCount, id: \.self) { display in
+                        let chapterIdx = chapterIndex(forDisplay: display, total: total)
+                        let item = chapters[chapterIdx]
+                        ChapterRowView(
+                            sourceId: book.sourceId,
+                            number: chapterIdx + 1,
+                            item: item,
+                            subtitle: chapterSub(item, book: book),
+                            isLastPlayed: isLastPlayed(item),
+                            palette: p
+                        ) {
+                            playChapter(item, book: book)
+                        }
+                        .id(scrollId(display: display))
+                        if display < visibleCount - 1 {
                             Divider().overlay(p.line).padding(.leading, 44)
                         }
                     }
@@ -451,11 +540,11 @@ struct BookDetailView: View {
                 .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
                 .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
 
-                if collapsed && chapters.count > visible.count {
+                if collapsed && total > visibleCount {
                     Button {
                         collapsed = false
                     } label: {
-                        Text("展开全部 \(chapters.count) 集")
+                        Text("展开全部 \(total) 集")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(p.accent)
                             .frame(maxWidth: .infinity)
@@ -468,37 +557,8 @@ struct BookDetailView: View {
         }
     }
 
-    private func chapterRow(_ item: MediaItem, book: Book, p: ThemePalette) -> some View {
-        let playing = isPlayingItem(item, book: book)
-        let index = chapters.firstIndex(where: { $0.id == item.id && $0.name == item.name }) ?? 0
-        return Button {
-            playChapter(item, book: book)
-        } label: {
-            HStack(spacing: 12) {
-                Text("\(index)")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(playing ? p.accent : p.text3)
-                    .frame(width: 24, alignment: .trailing)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.name)
-                        .font(.system(size: 14.5, weight: playing ? .semibold : .medium))
-                        .foregroundStyle(playing ? p.accent : p.text)
-                        .lineLimit(1)
-                    Text(chapterSub(item, book: book))
-                        .font(.system(size: 11))
-                        .foregroundStyle(p.text3)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "headphones")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(playing ? p.accent : p.text3.opacity(0.55))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+    private func scrollId(display: Int) -> String {
+        "chapter-\(display)"
     }
 
     private func chapterSub(_ item: MediaItem, book: Book) -> String {
@@ -513,6 +573,11 @@ struct BookDetailView: View {
         return item.ext.isEmpty ? "音频" : item.ext.uppercased()
     }
 
+    private func isLastPlayed(_ item: MediaItem) -> Bool {
+        guard let pos = resumePosition, !pos.isCurrentlyPlaying else { return false }
+        return pos.item.id == item.id && pos.item.name == item.name
+    }
+
     private func volumeName(for item: MediaItem, in book: Book) -> String? {
         guard let volumes = book.volumeDirs, !volumes.isEmpty else { return nil }
         let path = item.path
@@ -523,13 +588,6 @@ struct BookDetailView: View {
             }
         }
         return nil
-    }
-
-    private func isPlayingItem(_ item: MediaItem, book: Book) -> Bool {
-        guard player.currentSource?.id == book.sourceId else { return false }
-        guard player.queueIndex >= 0, player.queueIndex < player.queue.count else { return false }
-        let current = player.queue[player.queueIndex]
-        return current.id == item.id && current.name == item.name
     }
 
     // MARK: - 文件
@@ -598,32 +656,102 @@ struct BookDetailView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - 行为
+    // MARK: - 章节加载（缓存秒开 + SWR）
 
-    private func reloadChapters() async {
+    private func reloadChapters(forceRefresh: Bool) async {
         guard let book = store.book(id: bookId) else {
             chapters = []
+            resumePosition = nil
+            chaptersLoading = false
             return
         }
-        await loadChapters(book: book)
-    }
-
-    private func loadChapters(book: Book) async {
         guard let source = store.source(id: book.sourceId) else {
             chapters = []
+            resumePosition = nil
             chapterError = "这个来源已被删除"
+            chaptersLoading = false
             return
         }
-        chaptersLoading = true
+        // 1) 缓存优先：扫库/上次加载落盘的章节直接展示（0ms 秒开）
+        if !forceRefresh, let cached = env.chapterCache.load(bookId: bookId) {
+            chapters = cached.items
+            chaptersLoading = false
+            chapterError = nil
+            refreshResumePosition()
+            if cached.fresh { return }
+            // 超过 10 分钟新鲜期：先展示旧缓存，再后台静默拉取（SWR）
+            await fetchChapters(book: book, source: source, silent: true)
+            return
+        }
+        // 2) 无缓存 / 手动刷新：正常拉取
         chapterError = nil
+        await fetchChapters(book: book, source: source, silent: false)
+    }
+
+    private func fetchChapters(book: Book, source: Source, silent: Bool) async {
+        if !silent { chaptersLoading = true }
         do {
-            chapters = try await env.resolver.audioItems(forBook: book, source: source)
+            let items = try await env.resolver.audioItems(forBook: book, source: source)
+            guard !Task.isCancelled, store.book(id: bookId)?.id == book.id else { return }
+            chapters = items
+            chapterError = nil
+            env.chapterCache.save(bookId: book.id, items: items)
+            refreshResumePosition()
         } catch {
-            chapters = []
-            chapterError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            if chapters.isEmpty {
+                chapterError = error.localizedDescription
+            }
         }
         chaptersLoading = false
     }
+
+    private func refreshResumePosition() {
+        guard let book = store.book(id: bookId), !chapters.isEmpty else {
+            resumePosition = nil
+            return
+        }
+        let context = BookResumeLocator.PlaybackContext(
+            sourceId: player.currentSource?.id,
+            dirId: player.currentDirId,
+            folderName: player.folderName,
+            queue: player.queue,
+            queueIndex: player.queueIndex
+        )
+        resumePosition = BookResumeLocator.locate(
+            book: book,
+            items: chapters,
+            queue: store.queue,
+            recent: store.recent,
+            pos: store.pos,
+            context: context
+        )
+    }
+
+    /// 自动滚动到上次播放 / 正在播放的一集（倒序、折叠时同样准确）。
+    private func focusResume(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard tab == .chapters, let pos = resumePosition, !chapters.isEmpty else { return }
+        let total = chapters.count
+        guard pos.index >= 0, pos.index < total else { return }
+        let display = displayIndex(forChapter: pos.index, total: total)
+        if collapsed && display >= 6 {
+            collapsed = false
+        }
+        let id = scrollId(display: display)
+        let delay: UInt64 = animated ? 60_000_000 : 160_000_000
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay)
+            if animated {
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    proxy.scrollTo(id, anchor: .center)
+                }
+            } else {
+                proxy.scrollTo(id, anchor: .center)
+            }
+        }
+    }
+
+    // MARK: - 行为
 
     private func primaryAction(_ book: Book) {
         if isCurrentBook(book) && !player.queue.isEmpty {
@@ -641,7 +769,7 @@ struct BookDetailView: View {
         }
         let folder = book.folderName.isEmpty ? book.displayTitle : book.folderName
         if !chapters.isEmpty {
-            let idx = resumeIndex(book, in: chapters)
+            let idx = resumeTargetIndex(book, in: chapters)
             let item = chapters[idx]
             player.startQueue(
                 items: chapters,
@@ -662,7 +790,7 @@ struct BookDetailView: View {
                     env.toasts.show("这本书里还没有可播放的音频")
                     return
                 }
-                let idx = resumeIndex(book, in: queue)
+                let idx = resumeTargetIndex(book, in: queue)
                 let item = queue[idx]
                 player.startQueue(
                     items: queue,
@@ -701,15 +829,25 @@ struct BookDetailView: View {
         router.openPlayer()
     }
 
-    private func resumeIndex(_ book: Book, in items: [MediaItem]) -> Int {
+    /// 阶段 E：起播下标统一走 `BookResumeLocator`（正在播 → 队列快照 → 最近进度最新一条；已听完顺延下一集）。
+    private func resumeTargetIndex(_ book: Book, in items: [MediaItem]) -> Int {
         guard !items.isEmpty else { return 0 }
-        if let q = store.queue, q.srcId == book.sourceId, q.dirId == book.dirId,
-           q.idx >= 0, q.idx < items.count {
-            return q.idx
-        }
-        if let recent = store.recent.first(where: { $0.srcId == book.sourceId && $0.dirId == book.dirId }),
-           let idx = items.firstIndex(where: { $0.id == recent.id || $0.name == recent.name }) {
-            return idx
+        let context = BookResumeLocator.PlaybackContext(
+            sourceId: player.currentSource?.id,
+            dirId: player.currentDirId,
+            folderName: player.folderName,
+            queue: player.queue,
+            queueIndex: player.queueIndex
+        )
+        if let pos = BookResumeLocator.locate(
+            book: book,
+            items: items,
+            queue: store.queue,
+            recent: store.recent,
+            pos: store.pos,
+            context: context
+        ) {
+            return max(0, min(items.count - 1, pos.index))
         }
         return 0
     }
@@ -751,5 +889,116 @@ struct BookDetailView: View {
             .foregroundStyle(p.accent)
             .buttonStyle(.plain)
         }
+    }
+}
+
+// MARK: - 主播放按钮（仅该子视图观察播放器：暂停/继续与 0.5s 进度刷新不重算整页章节列表）
+
+@MainActor
+private struct BookPrimaryPlayButton: View {
+    let book: Book
+    let fallbackTitle: String
+    let palette: ThemePalette
+    let onTap: () -> Void
+
+    @EnvironmentObject private var player: AudioPlayerController
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .bold))
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(palette.text)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 13)
+            .background(Capsule().fill(palette.card))
+            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    private var isCurrent: Bool {
+        guard player.currentSource?.id == book.sourceId else { return false }
+        if player.folderName == book.folderName || player.folderName == book.displayTitle { return true }
+        if let volumes = book.volumeDirs, volumes.contains(where: { $0.dirId == player.currentDirId }) { return true }
+        return player.currentDirId == book.dirId
+    }
+
+    private var title: String {
+        if isCurrent {
+            return player.state.playing ? "暂停" : "继续播放"
+        }
+        return fallbackTitle.isEmpty ? "播放" : fallbackTitle
+    }
+
+    private var icon: String {
+        if isCurrent && player.state.playing { return "pause.fill" }
+        return "play.fill"
+    }
+}
+
+// MARK: - 轻量章节行（只有可见行观察播放器；编号/副标由父级预计算，无 O(N²) 查找）
+
+@MainActor
+private struct ChapterRowView: View {
+    let sourceId: String
+    let number: Int
+    let item: MediaItem
+    let subtitle: String
+    let isLastPlayed: Bool
+    let palette: ThemePalette
+    let onTap: () -> Void
+
+    @EnvironmentObject private var player: AudioPlayerController
+
+    var body: some View {
+        let playing = isPlaying
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                Text("\(number)")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(playing ? palette.accent : palette.text3)
+                    .frame(width: 24, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name)
+                        .font(.system(size: 14.5, weight: playing ? .semibold : .medium))
+                        .foregroundStyle(playing ? palette.accent : palette.text)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if isLastPlayed {
+                            Text("上次听到")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(palette.accentTint))
+                        }
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.text3)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isLastPlayed ? "bookmark.fill" : "headphones")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(playing || isLastPlayed ? palette.accent : palette.text3.opacity(0.55))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var isPlaying: Bool {
+        guard player.currentSource?.id == sourceId else { return false }
+        guard player.queueIndex >= 0, player.queueIndex < player.queue.count else { return false }
+        let current = player.queue[player.queueIndex]
+        return current.id == item.id && current.name == item.name
     }
 }

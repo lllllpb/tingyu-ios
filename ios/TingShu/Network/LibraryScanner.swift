@@ -24,6 +24,8 @@ struct LibraryScanResult {
     var failures: [String]
     /// book.id → 同目录封面图（传给 CoverScraper 一级目录封面）
     var coverItems: [String: MediaItem]
+    /// 阶段 E：book.id → 扫描时已拿到的音频条目（供 BookChapterCache 落盘，首次点开 0ms 秒开）
+    var bookItems: [String: [MediaItem]] = [:]
 }
 
 /// 浏览页「批量刮削」目标规划的纯值类型（BrowseView 与 Linux 单测共用）。
@@ -243,7 +245,8 @@ final class LibraryScanner {
             books: state.books,
             scannedDirs: state.scannedDirs,
             failures: state.failures,
-            coverItems: state.coverItems
+            coverItems: state.coverItems,
+            bookItems: state.bookItems
         )
     }
 
@@ -315,6 +318,7 @@ private final class ScanState {
 
     var books: [Book] = []
     var coverItems: [String: MediaItem] = [:]
+    var bookItems: [String: [MediaItem]] = [:]
     var failures: [String] = []
     var scannedDirs = 0
     var visited = Set<String>()
@@ -348,7 +352,7 @@ private final class ScanState {
         }
         if Task.isCancelled { return }
 
-        let audio = items.filter { !$0.dir && AudioExt.isAudio($0.ext) }
+        let audio = MediaSorter.audioList(items)
         let subdirs = MediaSorter.browseSort(items.filter { $0.dir && !LibraryScanner.isJunkDirectory($0.name) })
         let maxDepth = max(1, root.maxDepth)
         if !audio.isEmpty {
@@ -383,6 +387,7 @@ private final class ScanState {
                 scrapedAt: 0
             )
             books.append(book)
+            bookItems[book.id] = audio
             if let coverItem { coverItems[book.id] = coverItem }
             return
         }
@@ -427,6 +432,7 @@ private final class ScanState {
         }
         guard !named.isEmpty else { return false }
         var volumes: [BookVolume] = []
+        var mergedItems = MediaSorter.audioList(directAudio)
         var totalTracks = directAudio.count
         var totalSize = directAudio.reduce(Int64(0)) { $0 + max(0, $1.size) }
         for sub in named {
@@ -435,6 +441,7 @@ private final class ScanState {
             let childPath = LibraryScanner.childDirPath(parent: displayPath, childName: sub.name)
             guard let probe = await probeVolume(dirId: childId, dirPath: childPath, name: sub.name) else { continue }
             volumes.append(probe.volume)
+            mergedItems.append(contentsOf: probe.items)
             totalTracks += probe.trackCount
             totalSize += probe.totalSize
         }
@@ -464,24 +471,25 @@ private final class ScanState {
             volumeDirs: volumes
         )
         books.append(book)
+        bookItems[book.id] = mergedItems
         if let coverItem { coverItems[book.id] = coverItem }
         return true
     }
 
-    /// 单卷探测：向上汇总至多 2 层子目录音频；无音频返回 nil。
-    private func probeVolume(dirId: String, dirPath: String, name: String) async -> (volume: BookVolume, trackCount: Int, totalSize: Int64)? {
-        guard let found = await collectAudio(dirId: dirId, depth: 2), found.count > 0 else { return nil }
-        return (BookVolume(dirId: dirId, dirPath: dirPath, name: name, trackCount: found.count), found.count, found.totalSize)
+    /// 单卷探测：向上汇总至多 2 层子目录音频；无音频返回 nil（同时返回条目供章节缓存落盘）。
+    private func probeVolume(dirId: String, dirPath: String, name: String) async -> (volume: BookVolume, trackCount: Int, totalSize: Int64, items: [MediaItem])? {
+        let found = await collectAudioItems(dirId: dirId, depth: 2, visited: [])
+        guard !found.isEmpty else { return nil }
+        let size = found.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        return (BookVolume(dirId: dirId, dirPath: dirPath, name: name, trackCount: found.count), found.count, size, found)
     }
 
     /// 递归汇总目录内音频（当前层直属 + 向下至多 `depth` 层；与 MediaResolver.audioItems 对齐）。
-    private func collectAudio(dirId: String, depth: Int, visited: Set<String> = []) async -> (count: Int, totalSize: Int64)? {
+    private func collectAudioItems(dirId: String, depth: Int, visited: Set<String>) async -> [MediaItem] {
         let key = dirId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if LibraryScanner.isRootDirId(dirId, sourceId: source.id) || visited.contains(key) { return nil }
-        guard let items = try? await listing.list(source: source, dirId: dirId) else { return nil }
-        let direct = items.filter { !$0.dir && AudioExt.isAudio($0.ext) }
-        var count = direct.count
-        var size = direct.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        if LibraryScanner.isRootDirId(dirId, sourceId: source.id) || visited.contains(key) { return [] }
+        guard let items = try? await listing.list(source: source, dirId: dirId) else { return [] }
+        var out = MediaSorter.audioList(items)
         if depth > 0 {
             var nextVisited = visited
             nextVisited.insert(key)
@@ -490,12 +498,9 @@ private final class ScanState {
                 if Task.isCancelled { break }
                 let subId = LibraryScanner.childDirId(sub)
                 if subId == dirId { continue }
-                if let nested = await collectAudio(dirId: subId, depth: depth - 1, visited: nextVisited) {
-                    count += nested.count
-                    size += nested.totalSize
-                }
+                out.append(contentsOf: await collectAudioItems(dirId: subId, depth: depth - 1, visited: nextVisited))
             }
         }
-        return count > 0 ? (count, size) : nil
+        return out
     }
 }

@@ -32,6 +32,7 @@ struct HomeView: View {
     @State private var rescrapeTarget: Book?
     @State private var rescrapeQuery: String = ""
     @State private var showRescrapeAlert = false
+    @State private var customCoverBook: Book?
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -63,6 +64,10 @@ struct HomeView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(item: $customCoverBook) { target in
+            CustomCoverSheet(book: target)
+                .environmentObject(env)
+        }
         .alert("改名重刮", isPresented: $showRescrapeAlert) {
             TextField("书名", text: $rescrapeQuery)
             Button("取消", role: .cancel) { rescrapeTarget = nil }
@@ -407,6 +412,7 @@ struct HomeView: View {
                                         palette: p,
                                         onOpen: { openBook(book) },
                                         onRenameRescrape: { beginRescrape(book) },
+                                        onCustomCover: { customCoverBook = book },
                                         onRescrape: {
                                             env.library.rescrape(bookId: book.id)
                                             env.toasts.show("正在重新刮削《\(book.displayTitle)》…")
@@ -496,21 +502,25 @@ struct HomeView: View {
         return x == y
     }
 
+    /// 阶段 E：接入 `BookResumeLocator.matches` —— 兼容分卷 dirId / 专辑名，非当前队列书籍也能按最近进度显示。
     private func progressRatio(for book: Book) -> Double {
         if let q = store.queue, q.srcId == book.sourceId,
-           sameDir(q.dirId, book.dirId, sourceId: book.sourceId),
+           BookResumeLocator.matches(book: book, srcId: q.srcId, dirId: q.dirId, folderName: q.folder),
            q.idx >= 0, q.idx < q.items.count {
             let item = q.items[q.idx]
             if let prog = store.progress(srcId: book.sourceId, itemId: item.id), prog.d > 0 {
                 return min(1, max(0, prog.t / prog.d))
             }
         }
-        if let r = store.recent.first(where: { entry in
+        let matched = store.recent.filter { entry in
             guard entry.srcId == book.sourceId else { return false }
-            if let dir = entry.dirId, sameDir(dir, book.dirId, sourceId: book.sourceId) { return true }
+            if BookResumeLocator.matches(book: book, srcId: entry.srcId, dirId: entry.dirId, folderName: entry.folder) {
+                return true
+            }
             return entry.folder == book.folderName || entry.folder == book.displayTitle
-        }) {
-            if let prog = store.progress(srcId: book.sourceId, itemId: r.id), prog.d > 0 {
+        }.sorted { $0.at > $1.at }
+        for entry in matched {
+            if let prog = store.progress(srcId: book.sourceId, itemId: entry.id), prog.d > 0 {
                 return min(1, max(0, prog.t / prog.d))
             }
         }
@@ -609,6 +619,7 @@ private struct BookCard: View {
     let palette: ThemePalette
     let onOpen: () -> Void
     let onRenameRescrape: () -> Void
+    let onCustomCover: () -> Void
     let onRescrape: () -> Void
     let onRemove: () -> Void
 
@@ -663,6 +674,11 @@ private struct BookCard: View {
         }
         .contentShape(Rectangle())
         .contextMenu {
+            Button {
+                onCustomCover()
+            } label: {
+                Label("自定义封面", systemImage: "photo")
+            }
             Button {
                 onRenameRescrape()
             } label: {

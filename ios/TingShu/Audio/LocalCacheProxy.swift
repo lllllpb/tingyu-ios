@@ -229,6 +229,33 @@ final class LocalCacheProxy {
         }
     }
 
+    /// 阶段 E：整章缓存并等待完成（FLV 解包前用；复用 AudioCacheSession 的 Cookie/412 重解析/断点续传）。
+    /// 返回是否拿到完整缓存；超时/校验失败返回 false，由调用方回落 VLC 播代理 URL。
+    func warmAndWait(
+        title: String,
+        sub: String,
+        url: String,
+        headers: [String: String],
+        ext: String,
+        ref: ResolveRef,
+        timeout: TimeInterval = 45
+    ) async -> Bool {
+        let entry = ProxyEntry(token: "", url: url, headers: headers, title: title, sub: sub, ref: ref, ext: ext)
+        let session = sessionFor(entry: entry)
+        session.start(url: url, headers: headers, ref: ref)
+        let deadline = Date().addingTimeInterval(max(1, timeout))
+        while Date() < deadline {
+            if Task.isCancelled { return false }
+            let snap = session.snapshot()
+            if snap.invalidPayload { return false }
+            if let failure = snap.failure, !failure.isEmpty { return false }
+            if snap.finished && snap.failure == nil { return true }
+            if snap.totalSize > 0 && snap.cacheEnd >= snap.totalSize { return true }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        return false
+    }
+
     // MARK: - 连接处理
 
     private func accept(_ connection: NWConnection) async {

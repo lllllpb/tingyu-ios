@@ -12,6 +12,8 @@ enum CoverSource: String, Codable, CaseIterable, Sendable {
     case sogou
     case bing
     case vector
+    /// 阶段 E：用户自定义封面（相册 / 图片链接），锁定后不被自动刮削覆盖。
+    case custom
 
     var displayName: String {
         switch self {
@@ -24,7 +26,59 @@ enum CoverSource: String, Codable, CaseIterable, Sendable {
         case .sogou: return "搜狗图片"
         case .bing: return "必应图片"
         case .vector: return "矢量书封"
+        case .custom: return "自定义封面"
         }
+    }
+}
+
+/// 自定义封面文件名与回退解析（纯逻辑，可 Linux 单测）。
+/// 换签 / 重装后沙盒容器 UUID 会变，旧 `file://.../custom_covers/<name>.jpg` 绝对路径失效；
+/// 读取时按 `lastPathComponent` 回退到当前 `supportRoot/custom_covers/` 与 `library_covers/`。
+enum CustomCoverStore {
+    static let customDirName = "custom_covers"
+    static let libraryDirName = "library_covers"
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+
+    /// 同书文件名前缀：md5(bookId) 前 12 位 hex。
+    static func filePrefix(bookId: String) -> String {
+        String(MD5.hex(bookId).prefix(12))
+    }
+
+    /// 自定义封面落盘文件名：`<hash>-<timestampMs>.jpg`。
+    static func fileName(bookId: String, timestampMs: Int) -> String {
+        "\(filePrefix(bookId: bookId))-\(timestampMs).jpg"
+    }
+
+    /// 判断是否是本模块生成的自定义封面文件名（`<12 hex>-<digits>.jpg`）。
+    static func isManagedFileName(_ name: String) -> Bool {
+        let ns = name as NSString
+        guard ns.pathExtension.lowercased() == "jpg" else { return false }
+        let base = ns.deletingPathExtension
+        let parts = base.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].count == 12 else { return false }
+        guard parts[0].allSatisfy({ $0.isHexDigit }) else { return false }
+        let stamp = parts[1]
+        return !stamp.isEmpty && stamp.allSatisfy({ $0.isNumber })
+    }
+
+    /// 从 coverURL 取可回退的本地文件名（仅 `file://` 且为图片扩展名）；远程 URL / 空串返回 nil。
+    static func fallbackFileName(for coverURL: String) -> String? {
+        let trimmed = coverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed), url.isFileURL else { return nil }
+        let name = url.lastPathComponent
+        guard !name.isEmpty else { return nil }
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard imageExtensions.contains(ext) else { return nil }
+        return name
+    }
+
+    /// 回退候选顺序：`custom_covers`（自定义封面）优先，再 `library_covers`（目录封面）。
+    static func fallbackFileURLs(coverURL: String, supportRoot: URL) -> [URL] {
+        guard let name = fallbackFileName(for: coverURL) else { return [] }
+        return [
+            supportRoot.appendingPathComponent(customDirName, isDirectory: true).appendingPathComponent(name),
+            supportRoot.appendingPathComponent(libraryDirName, isDirectory: true).appendingPathComponent(name)
+        ]
     }
 }
 

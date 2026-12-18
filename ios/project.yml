@@ -1,4 +1,10 @@
 name: TingShu
+packages:
+  # 阶段 E：VLCKit（MobileVLCKit 二进制 xcframework）仅用于 Apple 原生解码不了的扩展格式兜底
+  VLCKit:
+    url: https://github.com/rsalesas/VLCKit
+    from: 3.6.6
+
 options:
   bundleIdPrefix: com.minis
   deploymentTarget:
@@ -23,6 +29,9 @@ targets:
       - path: TingShu
         excludes:
           - App/Info.plist
+    dependencies:
+      - package: VLCKit
+        product: VLCKit
     settings:
       base:
         PRODUCT_NAME: TingShu

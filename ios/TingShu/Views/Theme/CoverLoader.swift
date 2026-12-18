@@ -10,14 +10,17 @@ final class CoverLoader: ObservableObject {
 
     private let cache: AudioCacheManager
     private let log: DiagnosticLog?
+    /// 阶段 E：`Application Support` 根目录（自定义封面 / 目录封面回退按文件名查找，换签容器路径变化也能找回）。
+    private let supportRoot: URL?
     private let maxPixel: CGFloat = 640
     private var diskMemCache: [String: UIImage] = [:]
     private var loadedMissing: Set<String> = []
     private var loading: Set<String> = []
 
-    init(cache: AudioCacheManager, log: DiagnosticLog? = nil) {
+    init(cache: AudioCacheManager, log: DiagnosticLog? = nil, supportRoot: URL? = nil) {
         self.cache = cache
         self.log = log
+        self.supportRoot = supportRoot
     }
 
     /// 读图（不会触发网络；不修改 @Published，避免在 body 里发布变更）。
@@ -27,12 +30,37 @@ final class CoverLoader: ObservableObject {
         if let image = diskMemCache[coverURL] { return image }
         if loadedMissing.contains(coverURL) { return nil }
         let file = cache.coverFile(coverURL: coverURL)
-        guard let data = try? Data(contentsOf: file), let image = UIImage(data: data) else {
-            loadedMissing.insert(coverURL)
-            return nil
+        if let data = try? Data(contentsOf: file), let image = UIImage(data: data) {
+            diskMemCache[coverURL] = image
+            return image
         }
-        diskMemCache[coverURL] = image
-        return image
+        // 阶段 E：容器 UUID 变化后旧 file:// 绝对路径失效 → 按文件名回退到当前 supportRoot
+        if let root = supportRoot {
+            for candidate in CustomCoverStore.fallbackFileURLs(coverURL: coverURL, supportRoot: root) {
+                if let data = try? Data(contentsOf: candidate), let image = UIImage(data: data) {
+                    diskMemCache[coverURL] = image
+                    return image
+                }
+            }
+        }
+        loadedMissing.insert(coverURL)
+        return nil
+    }
+
+    /// 阶段 E：自定义封面写入后即时入内存缓存，书架 / 详情页立即刷新。
+    func setImage(_ image: UIImage, for coverURL: String) {
+        guard !coverURL.isEmpty else { return }
+        images[coverURL] = image
+        loadedMissing.remove(coverURL)
+    }
+
+    /// 阶段 E：封面被替换 / 恢复自动刮削时清掉旧 URL 的内存与磁盘缓存，下一次 load 重新拉取。
+    func invalidate(coverURL: String) {
+        guard !coverURL.isEmpty else { return }
+        images.removeValue(forKey: coverURL)
+        diskMemCache.removeValue(forKey: coverURL)
+        loadedMissing.remove(coverURL)
+        try? FileManager.default.removeItem(at: cache.coverFile(coverURL: coverURL))
     }
 
     /// 本地来源书签（file:// 封面需要 security-scoped 读取）；由 AppEnvironment 注入。
@@ -51,12 +79,14 @@ final class CoverLoader: ObservableObject {
         }
         let cache = self.cache
         let maxPixel = self.maxPixel
+        let fallbacks = supportRoot.map { CustomCoverStore.fallbackFileURLs(coverURL: coverURL, supportRoot: $0) } ?? []
         Task { [weak self] in
             // 读盘/网络/降采样/写盘全部在非主线程执行，避免书架滚动掉帧
             let loaded = await Self.fetchAndStore(
                 coverURL: coverURL,
                 headers: headers,
                 bookmarks: bookmarks,
+                fallbackFiles: fallbacks,
                 cache: cache,
                 maxPixel: maxPixel
             )
@@ -75,6 +105,7 @@ final class CoverLoader: ObservableObject {
         coverURL: String,
         headers: [String: String],
         bookmarks: [String],
+        fallbackFiles: [URL] = [],
         cache: AudioCacheManager,
         maxPixel: CGFloat
     ) async -> UIImage? {
@@ -82,6 +113,14 @@ final class CoverLoader: ObservableObject {
         var data: Data?
         if url.isFileURL {
             data = readLocalFile(url: url, bookmarks: bookmarks)
+            if data == nil {
+                for candidate in fallbackFiles {
+                    if let local = try? Data(contentsOf: candidate), !local.isEmpty {
+                        data = local
+                        break
+                    }
+                }
+            }
         } else {
             var request = URLRequest(url: url)
             request.timeoutInterval = 15

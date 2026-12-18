@@ -1990,4 +1990,299 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(probe.queries.contains { $0.contains("1-400") })
     }
 
+    // MARK: - 阶段 E：三层播放引擎 / 自定义封面 / 章节缓存 / 上次播放定位 / 并发分页
+
+    private func makeFLVHeader() -> Data {
+        Data([0x46, 0x4C, 0x56, 0x01, 0x04, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00])
+    }
+
+    private func makeFLVTag(type: UInt8, payload: [UInt8]) -> Data {
+        var d = Data()
+        let size = payload.count
+        d.append(type)
+        d.append(UInt8((size >> 16) & 0xFF))
+        d.append(UInt8((size >> 8) & 0xFF))
+        d.append(UInt8(size & 0xFF))
+        d.append(contentsOf: [0, 0, 0, 0]) // timestamp (3) + extended (1)
+        d.append(contentsOf: [0, 0, 0]) // stream id
+        d.append(contentsOf: payload)
+        let prev = UInt32(11 + size)
+        d.append(UInt8((prev >> 24) & 0xFF))
+        d.append(UInt8((prev >> 16) & 0xFF))
+        d.append(UInt8((prev >> 8) & 0xFF))
+        d.append(UInt8(prev & 0xFF))
+        return d
+    }
+
+    private func expectedADTSHeader(profile: Int, srIndex: Int, channels: Int, rawCount: Int) -> Data {
+        let len: Int = 7 + rawCount
+        let profileBits: Int = (profile & 0x03) << 6
+        let srBits: Int = (srIndex & 0x0F) << 2
+        let channelHigh: Int = (channels >> 2) & 0x01
+        let channelLow: Int = (channels & 0x03) << 6
+        let lenHigh: Int = (len >> 11) & 0x03
+        let b0: UInt8 = 0xFF
+        let b1: UInt8 = 0xF1
+        let b2: UInt8 = UInt8(profileBits | srBits | channelHigh)
+        let b3: UInt8 = UInt8(channelLow | lenHigh)
+        let b4: UInt8 = UInt8((len >> 3) & 0xFF)
+        let b5: UInt8 = UInt8(((len & 0x07) << 5) | 0x1F)
+        let b6: UInt8 = 0xFC
+        var out = Data()
+        out.append(contentsOf: [b0, b1, b2, b3, b4, b5, b6])
+        return out
+    }
+
+    func testFLVRemuxerExtractsAACToADTS() throws {
+        // AudioSpecificConfig: AAC-LC (AOT=2), 44100Hz (samplingIndex=4), 立体声 (channel=2) → 0x12 0x10
+        let seqTag = makeFLVTag(type: 0x08, payload: [0xAF, 0x00, 0x12, 0x10])
+        let frame1: [UInt8] = [0x21, 0x22, 0x23, 0x24, 0x25]
+        let frame2: [UInt8] = [0x31, 0x32, 0x33]
+        let videoTag = makeFLVTag(type: 0x09, payload: [0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02])
+        let tag1 = makeFLVTag(type: 0x08, payload: [0xAF, 0x01] + frame1)
+        let tag2 = makeFLVTag(type: 0x08, payload: [0xAF, 0x01] + frame2)
+        let flv = makeFLVHeader() + seqTag + videoTag + tag1 + tag2
+
+        guard case .aac(let out) = try FLVAudioRemuxer.remux(flv) else {
+            return XCTFail("应解包为 AAC(ADTS)")
+        }
+        let expected = expectedADTSHeader(profile: 1, srIndex: 4, channels: 2, rawCount: frame1.count)
+            + Data(frame1)
+            + expectedADTSHeader(profile: 1, srIndex: 4, channels: 2, rawCount: frame2.count)
+            + Data(frame2)
+        XCTAssertEqual(out, expected)
+        XCTAssertEqual(out.count, 7 + frame1.count + 7 + frame2.count)
+        // ADTS 同步字 0xFFF
+        XCTAssertEqual(Array(out.prefix(2)), [0xFF, 0xF1])
+        // 扩展判定：flv / f4a / f4v 走解包，wma 等不走
+        for ext in ["flv", "FLV", " f4a ", "f4v"] {
+            XCTAssertTrue(AudioExt.isFLVRemuxable(ext), "应可解包: \(ext)")
+        }
+        for ext in ["wma", "mp3", "m4a", "ogg", "mkv", ""] {
+            XCTAssertFalse(AudioExt.isFLVRemuxable(ext), "不应解包: \(ext)")
+        }
+    }
+
+    func testFLVRemuxerExtractsMP3AndWritesFile() throws {
+        let p1: [UInt8] = [0xFF, 0xFB, 0x90, 0x00, 0x11]
+        let p2: [UInt8] = [0xFF, 0xFB, 0x90, 0x00, 0x22]
+        // SoundFormat 2 (MP3) + SoundFormat 14 (MPEG audio 8kHz)
+        let t1 = makeFLVTag(type: 0x08, payload: [0x2F] + p1)
+        let t2 = makeFLVTag(type: 0x08, payload: [0xEF] + p2)
+        let flv = makeFLVHeader() + t1 + t2
+        guard case .mp3(let out) = try FLVAudioRemuxer.remux(flv) else {
+            return XCTFail("应解包为 MP3")
+        }
+        XCTAssertEqual(out, Data(p1 + p2))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ts-flv-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let input = dir.appendingPathComponent("001.flv")
+        try flv.write(to: input)
+        let result = try FLVAudioRemuxer.remuxFile(input: input, outputDir: dir, baseName: "abc123")
+        XCTAssertEqual(result.ext, "mp3")
+        XCTAssertEqual(result.url.lastPathComponent, "abc123.remux.mp3")
+        XCTAssertEqual(try Data(contentsOf: result.url), out)
+    }
+
+    func testFLVRemuxerUnsupportedAndInvalidInputs() {
+        // Speex (SoundFormat 11) → unsupportedCodec
+        let speex = makeFLVHeader() + makeFLVTag(type: 0x08, payload: [0xB2, 0x00, 0x01, 0x02])
+        XCTAssertThrowsError(try FLVAudioRemuxer.remux(speex)) {
+            XCTAssertEqual($0 as? FLVRemuxError, .unsupportedCodec)
+        }
+        // 非 FLV 头 → invalidHeader
+        XCTAssertThrowsError(try FLVAudioRemuxer.remux(Data("not flv at all".utf8))) {
+            XCTAssertEqual($0 as? FLVRemuxError, .invalidHeader)
+        }
+        // 只有 AAC sequence header 无帧 → noAudioFrames
+        let seqOnly = makeFLVHeader() + makeFLVTag(type: 0x08, payload: [0xAF, 0x00, 0x12, 0x10])
+        XCTAssertThrowsError(try FLVAudioRemuxer.remux(seqOnly)) {
+            XCTAssertEqual($0 as? FLVRemuxError, .noAudioFrames)
+        }
+        // 只有视频 tag → noAudioFrames
+        let videoOnly = makeFLVHeader() + makeFLVTag(type: 0x09, payload: [0x17, 0x00, 0x00, 0x00])
+        XCTAssertThrowsError(try FLVAudioRemuxer.remux(videoOnly)) {
+            XCTAssertEqual($0 as? FLVRemuxError, .noAudioFrames)
+        }
+    }
+
+    func testAudioCacheManagerCleansRemuxCompanions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ts-remux-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = AudioCacheManager(root: root)
+        let key = AudioCacheManager.cacheKey(title: "第1集", sub: "书")
+        let good = Data([0x49, 0x44, 0x33, 0x04] + Array(repeating: 0x55, count: 2000))
+        try good.write(to: cache.audioFile(key: key))
+        let remux = cache.remuxFile(key: key, ext: "aac")
+        try Data([0xFF, 0xF1, 0x50]).write(to: remux)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: remux.path))
+
+        cache.removeAudioCache(key: key)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remux.path))
+
+        // prune：有效 .dat 的伴随文件保留，孤儿 .remux.* 清理
+        let key2 = AudioCacheManager.cacheKey(title: "第2集", sub: "书")
+        try good.write(to: cache.audioFile(key: key2))
+        let keep = cache.remuxFile(key: key2, ext: "mp3")
+        try Data([0xFF, 0xFB]).write(to: keep)
+        let orphan = cache.remuxFile(key: "orphankey0000000", ext: "aac")
+        try Data([0xFF, 0xF1]).write(to: orphan)
+        _ = cache.pruneAudio()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keep.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+
+        cache.clearAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keep.path))
+    }
+
+    func testBookChapterCacheReadWriteFreshAndSanitize() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ts-chapters-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = BookChapterCache(root: root, freshSeconds: 600)
+        let items = [
+            MediaItem(id: "a", name: "001.mp3", dir: false, size: 10, ext: "mp3"),
+            MediaItem(id: "b", name: "002.flv", dir: false, size: 20, ext: "flv")
+        ]
+        XCTAssertTrue(cache.save(bookId: "s1|d1", items: items, now: 1_000_000))
+        let fresh = cache.load(bookId: "s1|d1", now: 1_100_000)
+        XCTAssertEqual(fresh?.items, items)
+        XCTAssertEqual(fresh?.fresh, true)
+        let stale = cache.load(bookId: "s1|d1", now: 1_000_000 + 600_001)
+        XCTAssertEqual(stale?.items, items)
+        XCTAssertEqual(stale?.fresh, false)
+
+        // 损坏文件自动删除
+        try Data("not json".utf8).write(to: cache.fileURL(bookId: "s1|bad"))
+        XCTAssertNil(cache.load(bookId: "s1|bad"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.fileURL(bookId: "s1|bad").path))
+
+        // 失效清理：不在现存书集合中的缓存清理
+        XCTAssertTrue(cache.save(bookId: "s1|d2", items: items, now: 1_000_000))
+        let removed = cache.sanitize(validBookIds: ["s1|d1"])
+        XCTAssertEqual(removed, 1)
+        XCTAssertNotNil(cache.load(bookId: "s1|d1"))
+        XCTAssertNil(cache.load(bookId: "s1|d2"))
+    }
+
+    func testBookResumeLocatorPrioritiesAndVolumeCompatibility() {
+        let items = [
+            MediaItem(id: "i1", name: "001.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "i2", name: "002.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "i3", name: "003.flv", dir: false, ext: "flv")
+        ]
+        let book = Book(
+            sourceId: "s1", dirId: "d-parent", dirPath: "音书/有声/书",
+            folderName: "书", title: "书",
+            volumeDirs: [BookVolume(dirId: "d-v1", dirPath: "音书/有声/书/1-400", name: "1-400", trackCount: 2)]
+        )
+
+        // 1) 正在播此书（分卷 dirId 也命中）
+        let context = BookResumeLocator.PlaybackContext(
+            sourceId: "s1", dirId: "d-v1", folderName: "书", queue: items, queueIndex: 1
+        )
+        let playing = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: [:], context: context)
+        XCTAssertEqual(playing?.index, 1)
+        XCTAssertEqual(playing?.item.id, "i2")
+        XCTAssertEqual(playing?.isCurrentlyPlaying, true)
+
+        // 2) 队列快照命中（分卷 dirId），当前在别的来源
+        let q = QueueSnapshot(srcId: "s1", folder: "1-400", idx: 2, dirId: "d-v1", dirPath: "音书/有声/书/1-400", items: items)
+        let queued = BookResumeLocator.locate(
+            book: book, items: items, queue: q, recent: [], pos: [:],
+            context: BookResumeLocator.PlaybackContext(sourceId: "s2")
+        )
+        XCTAssertEqual(queued?.index, 2)
+        XCTAssertEqual(queued?.isCurrentlyPlaying, false)
+
+        // 3) 换听别的书后回来：recent + pos 中 at 最新的一集
+        let pos = [
+            "s1|i1": ProgressEntry(t: 100, d: 1000, at: 1000, finished: false),
+            "s1|i2": ProgressEntry(t: 300, d: 1000, at: 3000, finished: false)
+        ]
+        let recent = [
+            RecentEntry(key: "s1|i2", name: "002.mp3", id: "i2", path: "", srcId: "s1", srcName: "夸克", folder: "书", dirId: "d-v1", dirPath: "音书/有声/书/1-400", at: 3200)
+        ]
+        let latest = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: recent, pos: pos)
+        XCTAssertEqual(latest?.index, 1)
+        XCTAssertEqual(latest?.progress?.t, 300)
+
+        // 4) 已听完且有下一集 → 顺延下一集
+        var finishedPos = pos
+        finishedPos["s1|i2"] = ProgressEntry(t: 1000, d: 1000, at: 4000, finished: true)
+        let next = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: finishedPos)
+        XCTAssertEqual(next?.index, 2)
+        XCTAssertEqual(next?.item.id, "i3")
+
+        // 5) 最后一集已听完 → 仍定位最后一集
+        finishedPos["s1|i3"] = ProgressEntry(t: 1000, d: 1000, at: 5000, finished: true)
+        let last = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: finishedPos)
+        XCTAssertEqual(last?.index, 2)
+
+        // 6) 无任何记录 / 空章节 / 其它来源队列
+        XCTAssertNil(BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: [:]))
+        XCTAssertNil(BookResumeLocator.locate(book: book, items: [], queue: nil, recent: [], pos: pos))
+        let otherQueue = QueueSnapshot(srcId: "s2", folder: "书", idx: 0, dirId: "d-other", dirPath: "", items: items)
+        XCTAssertNil(BookResumeLocator.locate(book: book, items: items, queue: otherQueue, recent: [], pos: [:]))
+
+        // matches：书目录 / 分卷目录 / 书名 / 分卷名命中，其它来源或其它书 false
+        XCTAssertTrue(BookResumeLocator.matches(book: book, srcId: "s1", dirId: "d-parent"))
+        XCTAssertTrue(BookResumeLocator.matches(book: book, srcId: "s1", dirId: "d-v1"))
+        XCTAssertTrue(BookResumeLocator.matches(book: book, srcId: "s1", dirId: nil, folderName: "书"))
+        XCTAssertTrue(BookResumeLocator.matches(book: book, srcId: "s1", dirId: nil, folderName: "1-400"))
+        XCTAssertFalse(BookResumeLocator.matches(book: book, srcId: "s2", dirId: "d-v1"))
+        XCTAssertFalse(BookResumeLocator.matches(book: book, srcId: "s1", dirId: "d-other", folderName: "别的书"))
+    }
+
+    func testCustomCoverSourceAndFallbackPaths() throws {
+        XCTAssertEqual(CoverSource.custom.rawValue, "custom")
+        XCTAssertEqual(CoverSource.custom.displayName, "自定义封面")
+        for raw in ["directory", "ximalaya", "qingting", "weread", "douban", "baike", "sogou", "bing", "vector"] {
+            XCTAssertNotNil(CoverSource(rawValue: raw), "旧 rawValue 必须兼容: \(raw)")
+        }
+        let json = try JSONEncoder().encode(CoverSource.custom)
+        XCTAssertEqual(try JSONDecoder().decode(CoverSource.self, from: json), .custom)
+
+        let bookId = "s1|d-1"
+        let name = CustomCoverStore.fileName(bookId: bookId, timestampMs: 1_700_000_000_123)
+        XCTAssertEqual(name, CustomCoverStore.filePrefix(bookId: bookId) + "-1700000000123.jpg")
+        XCTAssertEqual(name.count, 12 + 1 + 13 + 4)
+        XCTAssertTrue(CustomCoverStore.isManagedFileName(name))
+        XCTAssertFalse(CustomCoverStore.isManagedFileName("abc-123.jpg"))
+        XCTAssertFalse(CustomCoverStore.isManagedFileName("screenshot.png"))
+        XCTAssertFalse(CustomCoverStore.isManagedFileName("zzzzzzzzzzzz-123.jpg"))
+
+        let root = URL(fileURLWithPath: "/tmp/container-UUID", isDirectory: true)
+        let oldURL = "file:///var/mobile/Containers/Data/Application/OLD-UUID/Library/Application%20Support/TingShu/custom_covers/\(name)"
+        let urls = CustomCoverStore.fallbackFileURLs(coverURL: oldURL, supportRoot: root)
+        XCTAssertEqual(urls.map { $0.lastPathComponent }, [name, name])
+        XCTAssertEqual(urls[0].deletingLastPathComponent().lastPathComponent, CustomCoverStore.customDirName)
+        XCTAssertEqual(urls[1].deletingLastPathComponent().lastPathComponent, CustomCoverStore.libraryDirName)
+        XCTAssertEqual(CustomCoverStore.fallbackFileName(for: oldURL), name)
+
+        // 远程链接 / 空串 / 非图片本地路径不参与本地回退
+        XCTAssertTrue(CustomCoverStore.fallbackFileURLs(coverURL: "https://img.example.com/a.jpg", supportRoot: root).isEmpty)
+        XCTAssertTrue(CustomCoverStore.fallbackFileURLs(coverURL: "", supportRoot: root).isEmpty)
+        XCTAssertTrue(CustomCoverStore.fallbackFileURLs(coverURL: "file:///tmp/not-image.txt", supportRoot: root).isEmpty)
+    }
+
+    func testQuarkPagePlannerConcurrentPlanAndMergeOrder() {
+        typealias Planner = QuarkClient.QuarkPagePlanner
+        XCTAssertEqual(Planner.plan(total: 1268, pageSize: 200, firstCount: 200), .concurrent(pages: [2, 3, 4, 5, 6, 7]))
+        XCTAssertEqual(Planner.plan(total: 400, pageSize: 200, firstCount: 200), .concurrent(pages: [2]))
+        XCTAssertEqual(Planner.plan(total: 200, pageSize: 200, firstCount: 200), .none)
+        XCTAssertEqual(Planner.plan(total: 150, pageSize: 200, firstCount: 150), .none)
+        XCTAssertEqual(Planner.plan(total: -1, pageSize: 200, firstCount: 200), .serial)
+        XCTAssertEqual(Planner.plan(total: 0, pageSize: 200, firstCount: 200), .serial)
+        XCTAssertEqual(Planner.plan(total: 0, pageSize: 200, firstCount: 50), .none)
+
+        let first = [MediaItem(id: "p1", name: "001.mp3", dir: false, ext: "mp3")]
+        let pages: [Int: [MediaItem]] = [
+            3: [MediaItem(id: "p3", name: "003.mp3", dir: false, ext: "mp3")],
+            2: [MediaItem(id: "p2", name: "002.mp3", dir: false, ext: "mp3")]
+        ]
+        let merged = Planner.merge(pageSize: 200, first: first, pages: pages, totalPages: 3)
+        XCTAssertEqual(merged.map { $0.id }, ["p1", "p2", "p3"])
+    }
 }

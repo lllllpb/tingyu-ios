@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 /// 书库扫描 + 自动刮削编排（书架首页与书库管理页共用，@MainActor 驱动 UI 进度）。
 @MainActor
@@ -18,18 +19,35 @@ final class LibraryService: ObservableObject {
     private let cache: AudioCacheManager
     private let log: DiagnosticLog
     private let coversDir: URL
+    /// 阶段 E：自定义封面目录（Application Support/TingShu/custom_covers，升级清缓存不丢）+ 按文件名回退根。
+    private let customCoversDir: URL
+    private let supportRoot: URL
+    /// 阶段 E：章节列表缓存（扫库/单本入库时顺手落盘，点开书籍 0ms 秒开）。
+    private let chapterCache: BookChapterCache
 
     private var scanTask: Task<Void, Never>?
     private var generation = 0
 
-    init(store: AppStore, resolver: MediaResolver, covers: CoverLoader, cache: AudioCacheManager, log: DiagnosticLog, supportRoot: URL) {
+    init(
+        store: AppStore,
+        resolver: MediaResolver,
+        covers: CoverLoader,
+        cache: AudioCacheManager,
+        log: DiagnosticLog,
+        supportRoot: URL,
+        chapterCache: BookChapterCache = BookChapterCache(root: BookChapterCache.defaultRoot())
+    ) {
         self.store = store
         self.resolver = resolver
         self.covers = covers
         self.cache = cache
         self.log = log
-        self.coversDir = supportRoot.appendingPathComponent("library_covers", isDirectory: true)
+        self.supportRoot = supportRoot
+        self.coversDir = supportRoot.appendingPathComponent(CustomCoverStore.libraryDirName, isDirectory: true)
+        self.customCoversDir = supportRoot.appendingPathComponent(CustomCoverStore.customDirName, isDirectory: true)
+        self.chapterCache = chapterCache
         try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: customCoversDir, withIntermediateDirectories: true)
     }
 
     var isBusy: Bool { scanning || scraping }
@@ -96,6 +114,7 @@ final class LibraryService: ObservableObject {
         guard !Task.isCancelled, generation == gen else { return }
         let now = Date().timeIntervalSince1970 * 1000
         store.applyScan(rootId: root.id, scanned: result.books, scannedAt: now)
+        cacheBookItems(result.bookItems)
         if !result.failures.isEmpty {
             let sample = result.failures.prefix(2).joined(separator: " | ")
             log.append("单本入库失败 \(root.displayName): \(sample)")
@@ -173,6 +192,7 @@ final class LibraryService: ObservableObject {
 
             let now = Date().timeIntervalSince1970 * 1000
             store.applyScan(rootId: root.id, scanned: result.books, scannedAt: now)
+            cacheBookItems(result.bookItems)
             if !result.failures.isEmpty {
                 let sample = result.failures.prefix(2).joined(separator: " | ")
                 log.append("书库扫描失败 \(root.displayName): \(sample)")
@@ -207,6 +227,115 @@ final class LibraryService: ObservableObject {
             activeRootId = nil
             progress = nil
             scrapeCurrent = ""
+            // 清理已移出书架 / 已被合并吸收的旧书章节缓存
+            chapterCache.sanitize(validBookIds: Set(store.books.map { $0.id }))
+        }
+    }
+
+    /// 阶段 E：把扫描时拿到的章节条目写入章节缓存（首次点开书籍 0ms 秒开）。
+    private func cacheBookItems(_ bookItems: [String: [MediaItem]]) {
+        for (bookId, items) in bookItems where !items.isEmpty {
+            chapterCache.save(bookId: bookId, items: items)
+        }
+    }
+
+    // MARK: - 自定义封面（阶段 E：相册 / 图片链接 / 恢复自动刮削）
+
+    /// 从相册选图：降采样 ≤ 800px JPEG 写入 `Application Support/TingShu/custom_covers/<hash>-<ts>.jpg`，
+    /// 清理同书旧文件并锁定封面（`coverLocked = true`），不被自动扫描 / 重刮覆盖。
+    func setCustomCover(bookId: String, imageData: Data) {
+        guard let book = store.book(id: bookId) else { return }
+        guard let image = CoverLoader.downsample(data: imageData, maxPixel: 800),
+              let jpeg = image.jpegData(compressionQuality: 0.86) else {
+            log.append("自定义封面失败：无法解码图片")
+            return
+        }
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        let fileName = CustomCoverStore.fileName(bookId: bookId, timestampMs: ts)
+        let fileURL = customCoversDir.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.createDirectory(at: customCoversDir, withIntermediateDirectories: true)
+            try jpeg.write(to: fileURL, options: [.atomic])
+        } catch {
+            log.append("自定义封面写入失败: \(error.localizedDescription)")
+            return
+        }
+        removeOldCustomCovers(bookId: bookId, keeping: fileName)
+        applyCustomCover(book: book, coverURL: fileURL.absoluteString, image: image)
+        log.append("自定义封面已保存 \(fileName)")
+    }
+
+    /// 输入图片链接作为封面：直接锁定为自定义封面并触发 CoverLoader 拉取。
+    func setCustomCoverURL(bookId: String, urlString: String) {
+        guard let book = store.book(id: bookId) else { return }
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed), let scheme = url.scheme,
+              scheme.lowercased() == "http" || scheme.lowercased() == "https" || url.isFileURL else {
+            log.append("自定义封面链接无效")
+            return
+        }
+        removeOldCustomCovers(bookId: bookId, keeping: nil)
+        let provided = url.isFileURL ? Self.copiedCustomCoverFile(from: url, into: customCoversDir, bookId: bookId, log: log) : nil
+        applyCustomCover(book: book, coverURL: provided ?? trimmed)
+        log.append("自定义封面链接已应用 host=\(DiagnosticFormat.host(url))")
+    }
+
+    /// 「恢复自动刮削」：清掉自定义封面文件与锁定，重新走多源刮削链。
+    func clearCustomCoverAndRescrape(bookId: String) {
+        guard var book = store.book(id: bookId) else { return }
+        let oldCover = book.coverURL
+        removeOldCustomCovers(bookId: bookId, keeping: nil)
+        covers.invalidate(coverURL: oldCover)
+        book.coverURL = ""
+        book.coverSource = .vector
+        book.coverLocked = false
+        book.scrapedAt = 0
+        store.updateBook(book)
+        rescrape(bookId: bookId)
+        log.append("恢复自动刮削 \(book.displayTitle)")
+    }
+
+    private func applyCustomCover(book: Book, coverURL: String, image: UIImage? = nil) {
+        var updated = book
+        if updated.coverURL != coverURL {
+            covers.invalidate(coverURL: updated.coverURL)
+        }
+        updated.coverURL = coverURL
+        updated.coverSource = .custom
+        updated.coverLocked = true
+        let now = Date().timeIntervalSince1970 * 1000
+        updated.scrapedAt = now
+        store.updateBook(updated)
+        syncAlbumMeta(updated, source: store.source(id: updated.sourceId), now: now)
+        if let image {
+            covers.setImage(image, for: coverURL)
+        } else {
+            covers.load(coverURL: coverURL)
+        }
+    }
+
+    /// 清理同书旧的自定义封面文件（保留 `keeping`）。
+    private func removeOldCustomCovers(bookId: String, keeping: String?) {
+        let prefix = CustomCoverStore.filePrefix(bookId: bookId) + "-"
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: customCoversDir.path) else { return }
+        for name in names where name.hasPrefix(prefix) && name != keeping {
+            try? FileManager.default.removeItem(at: customCoversDir.appendingPathComponent(name))
+        }
+    }
+
+    /// 用户提供本地文件时复制进 custom_covers 持久目录（保持换签后可按文件名回退）。
+    private static func copiedCustomCoverFile(from url: URL, into dir: URL, bookId: String, log: DiagnosticLog) -> String? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let ts = Int(Date().timeIntervalSince1970 * 1000)
+        let fileName = CustomCoverStore.fileName(bookId: bookId, timestampMs: ts)
+        let dest = dir.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: dest, options: [.atomic])
+            return dest.absoluteString
+        } catch {
+            log.append("自定义封面复制失败: \(error.localizedDescription)")
+            return nil
         }
     }
 
@@ -408,10 +537,10 @@ final class LibraryService: ObservableObject {
     }
 
     /// 把刮削出的 author / narrator / desc / category / metaSource 同步落盘到 AlbumMeta（旧页面 / 备份兼容）。
-    private func syncAlbumMeta(_ book: Book, source: Source, now: Double) {
-        let metaId = book.dirId.isEmpty ? source.id : book.dirId
+    private func syncAlbumMeta(_ book: Book, source: Source?, now: Double) {
+        let metaId = book.dirId.isEmpty ? (source?.id ?? book.sourceId) : book.dirId
         var record = store.albumMeta(srcId: book.sourceId, folderId: metaId)
-            ?? AlbumMeta(srcId: book.sourceId, srcName: source.name, id: metaId, path: book.dirPath, name: book.folderName)
+            ?? AlbumMeta(srcId: book.sourceId, srcName: source?.name ?? "", id: metaId, path: book.dirPath, name: book.folderName)
         record.name = book.folderName
         record.path = book.dirPath
         record.title = book.displayTitle
@@ -424,7 +553,9 @@ final class LibraryService: ObservableObject {
         record.isFinished = book.isFinished
         if !book.coverURL.isEmpty {
             record.cover = book.coverURL
-            if record.coverFrom == nil { record.coverFrom = book.coverSource.rawValue }
+            if record.coverFrom == nil || book.coverSource == .custom {
+                record.coverFrom = book.coverSource.rawValue
+            }
         }
         record.failed = false
         record.at = now

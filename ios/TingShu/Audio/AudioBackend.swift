@@ -64,12 +64,16 @@ final class UnsupportedFormatBackend: AudioBackend {
 }
 
 enum AudioBackendFactory {
-    /// 一期：原生格式 → AVPlayer；扩展格式 → 明确报错占位（二期替换为 SFBAudioEngine 后端）。
+    /// 阶段 E：原生格式 → AVPlayer；扩展格式 → 按需 VLCKit 兜底（未链接 VLCKit 时退回明确报错占位）。
     static func make(ext: String) -> AudioBackend {
         if AudioExt.isNativelyPlayable(ext) {
             return AVPlayerBackend()
         }
+        #if canImport(MobileVLCKit)
+        return VLCPlayerBackend()
+        #else
         return UnsupportedFormatBackend(ext: ext)
+        #endif
     }
 }
 

@@ -54,11 +54,18 @@ final class AudioCacheManager {
         try? "\(size)".data(using: .utf8)?.write(to: sizeFile(key: key), options: [.atomic])
     }
 
-    /// 阶段 A：删除某个 key 的音频缓存与 `.size`（坏缓存清理 / 重解析前）。
+    func remuxFile(key: String, ext: String) -> URL {
+        audioDir.appendingPathComponent("\(key).remux.\(ext.lowercased())")
+    }
+
+    /// 阶段 A：删除某个 key 的音频缓存与 `.size`（坏缓存清理 / 重解析前）；
+    /// 阶段 E：一并清理 FLV 解包伴随文件（`.remux.aac` / `.remux.mp3`）。
     func removeAudioCache(key: String) {
         let fm = FileManager.default
         try? fm.removeItem(at: audioFile(key: key))
         try? fm.removeItem(at: sizeFile(key: key))
+        try? fm.removeItem(at: remuxFile(key: key, ext: "aac"))
+        try? fm.removeItem(at: remuxFile(key: key, ext: "mp3"))
     }
 
     /// 冷启动自检单个缓存：< 1KB 或魔数不符（如被当成音频缓存的 JSON/HTML 错误体）→ 删除。
@@ -122,10 +129,21 @@ final class AudioCacheManager {
                 removed += 1
             }
         }
-        // 孤儿 .size
+        // 孤儿 .size 与孤儿 FLV 解包伴随文件（.remux.aac / .remux.mp3）
         let liveKeys = Set(datFiles.suffix(maxAudioFiles).map { $0.url.deletingPathExtension().lastPathComponent })
         for name in names where name.hasSuffix(".size") {
             let key = (name as NSString).deletingPathExtension
+            if !liveKeys.contains(key) {
+                try? fm.removeItem(at: audioDir.appendingPathComponent(name))
+            }
+        }
+        for name in names where name.hasSuffix(".remux.aac") || name.hasSuffix(".remux.mp3") {
+            let key: String
+            if name.hasSuffix(".remux.aac") {
+                key = String(name.dropLast(".remux.aac".count))
+            } else {
+                key = String(name.dropLast(".remux.mp3".count))
+            }
             if !liveKeys.contains(key) {
                 try? fm.removeItem(at: audioDir.appendingPathComponent(name))
             }
