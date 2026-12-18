@@ -20,7 +20,7 @@ final class VLCPlayerBackend: NSObject, AudioBackend, VLCMediaPlayerDelegate {
     private var pendingStartAt: Double = 0
     private var pendingAutoPlay = false
     private var pendingSpeed: Float = 1
-    private var duration: Double = 0
+    private(set) var duration: Double = 0
     private var currentTimeValue: Double = 0
     private var playingFlag = false
     private var volume: Float = 1
@@ -43,7 +43,7 @@ final class VLCPlayerBackend: NSObject, AudioBackend, VLCMediaPlayerDelegate {
     private func mediaDurationSeconds() -> Double {
         guard let media = player.media else { return 0 }
         // VLCKit 的 VLCMedia.length 为 VLCTime（毫秒）
-        let ms = Int64(media.length?.intValue ?? 0)
+        let ms = Int64(media.length.intValue)
         return ms > 0 ? Double(ms) / 1000.0 : 0
     }
 
@@ -154,7 +154,7 @@ final class VLCPlayerBackend: NSObject, AudioBackend, VLCMediaPlayerDelegate {
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let ms = Int64(self.player.time?.intValue ?? 0)
+            let ms = Int64(self.player.time.intValue)
             let seconds = max(0, Double(ms) / 1000.0)
             self.currentTimeValue = seconds
             if self.duration <= 0 {
