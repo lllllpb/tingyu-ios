@@ -1679,11 +1679,12 @@ final class CoreLogicTests: XCTestCase {
             "第1-400回", "第1卷", "第2部", "第3册", "第4集", "第5季", "第6篇", "第7辑",
             "卷一", "卷1", "上", "中", "下", "前", "后", "续", "终", "番外", "花絮", "彩蛋", "全集",
             "上中下", "上中下册", "CD1", "Disc 1", "Part 1", "Vol.1", "Volume 2", "Season 1", "S01",
-            "我的26岁女房客 1-400"
+            "我的26岁女房客 1-400",
+            "1~400", "401~800", "801~1200", "1201~1509end", "1201-1509END", "1201~1509 完", "801-1200[全集]"
         ] {
             XCTAssertTrue(LibraryScanner.isVolumeDirectoryName(name), "应为分卷: \(name)")
         }
-        for name in ["我的26岁女房客", "1984", "三体 第2季", "音书", "有声", "封面", "资料", "1", ""] {
+        for name in ["我的26岁女房客", "1984", "三体 第2季", "音书", "有声", "封面", "资料", "1", "", "80-90年代", "1509end", "1201~1509ending"] {
             XCTAssertFalse(LibraryScanner.isVolumeDirectoryName(name), "不应为分卷: \(name)")
         }
         for name in ["mp3", "M4A", "音频", "audio", "flac"] {
@@ -2401,6 +2402,79 @@ final class CoreLogicTests: XCTestCase {
             subfolders: [ScrapePlanFolder(id: "d-e1", name: "第1话", path: "音书/有声/赘婿/第1话")],
             breadcrumbs: crumbs)
         XCTAssertEqual(singlePlan.map { $0.id }, ["d-e1"])
+    }
+
+    func testVolumeRangeEndSuffixMergesFourPartsAndScrapePlanner() async {
+        for name in ["1~400", "401~800", "801~1200", "1201~1509end", "1201-1509END", "1201~1509 完", "801-1200[全集]"] {
+            XCTAssertTrue(LibraryScanner.isVolumeDirectoryName(name), "应为分卷: \(name)")
+        }
+        for name in ["80-90年代", "1509end", "1201~1509ending"] {
+            XCTAssertFalse(LibraryScanner.isVolumeDirectoryName(name), "不应为分卷: \(name)")
+        }
+
+        let volumeNames = ["1~400", "401~800", "801~1200", "1201~1509end"]
+        var tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-ys", name: "音书", dir: true)],
+            "d-ys": [MediaItem(id: "d-yousheng", name: "有声", dir: true)],
+            "d-yousheng": [MediaItem(id: "d-nv", name: "我的26岁女房客", dir: true)],
+            "d-nv": volumeNames.enumerated().map { idx, n in
+                MediaItem(id: "d-v\(idx + 1)", name: n, dir: true)
+            }
+        ]
+        for idx in 1...4 {
+            tree["d-v\(idx)"] = [MediaItem(id: "a\(idx)", name: "第\(idx).flv", dir: false, size: 100, ext: "flv")]
+        }
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let merged = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(merged.books.count, 1)
+        let book = merged.books[0]
+        XCTAssertEqual(book.folderName, "我的26岁女房客")
+        XCTAssertEqual(book.trackCount, 4)
+        XCTAssertEqual(book.volumeDirs?.map { $0.name }, volumeNames)
+        XCTAssertEqual(book.dirId, "d-nv")
+
+        // 刮削规划：父目录 4 个分卷子目录 → 只返回父目录 1 条
+        let crumbs = [
+            ScrapePlanCrumb(id: "", name: "夸克", path: ""),
+            ScrapePlanCrumb(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")
+        ]
+        let parentPlan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-nv", currentName: "我的26岁女房客",
+            currentPath: "音书/有声/我的26岁女房客",
+            subfolders: volumeNames.enumerated().map { idx, n in
+                ScrapePlanFolder(id: "d-v\(idx + 1)", name: n, path: "音书/有声/我的26岁女房客/" + n)
+            },
+            breadcrumbs: crumbs
+        )
+        XCTAssertEqual(parentPlan, [ScrapePlanTarget(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")])
+
+        // 面包屑在最后一个分卷内且无子目录 → 回退到父书目录
+        let insidePlan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-v4", currentName: "1201~1509end",
+            currentPath: "音书/有声/我的26岁女房客/1201~1509end",
+            subfolders: [],
+            breadcrumbs: crumbs + [
+                ScrapePlanCrumb(id: "d-v4", name: "1201~1509end", path: "音书/有声/我的26岁女房客/1201~1509end")
+            ]
+        )
+        XCTAssertEqual(insidePlan, [ScrapePlanTarget(id: "d-nv", name: "我的26岁女房客", path: "音书/有声/我的26岁女房客")])
+
+        // /音书/有声/ 分类目录并列多本书名不得误并
+        let categoryTree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-ys", name: "音书", dir: true)],
+            "d-ys": [MediaItem(id: "d-yousheng", name: "有声", dir: true)],
+            "d-yousheng": [
+                MediaItem(id: "d-bookA", name: "书A", dir: true),
+                MediaItem(id: "d-bookB", name: "书B", dir: true)
+            ],
+            "d-bookA": [MediaItem(id: "x1", name: "1.mp3", dir: false, ext: "mp3")],
+            "d-bookB": [MediaItem(id: "y1", name: "1.mp3", dir: false, ext: "mp3")]
+        ]
+        let category = await LibraryScanner(listing: FakeListing(tree: categoryTree)).scan(
+            root: LibraryRoot(id: "r2", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(category.books.map { $0.folderName }, ["书A", "书B"])
+        XCTAssertTrue(category.books.allSatisfy { $0.volumeDirs == nil })
     }
 
     func testMissevanAndPodcastParsingCoverSizesAndSources() throws {
