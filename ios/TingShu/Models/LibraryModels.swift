@@ -1,13 +1,15 @@
 import Foundation
 
-/// 封面 / 元数据来源（有声书多源链：喜马拉雅 → 蜻蜓 FM → 微信读书 → 百度百科 → 搜狗 → 必应 → 矢量书封）。
+/// 封面 / 元数据来源（有声书多源链：喜马拉雅 → 猫耳FM → 蜻蜓 FM → 微信读书 → 豆瓣 → Apple 播客 → 百度百科 → 搜狗 → 必应 → 矢量书封）。
 /// 新增 case 保持原始字符串不变，旧 `books.json` / `meta.json` 仍可无损解码。
 enum CoverSource: String, Codable, CaseIterable, Sendable {
     case directory
     case ximalaya
+    case missevan
     case qingting
     case weread
     case douban
+    case podcast
     case baike
     case sogou
     case bing
@@ -19,9 +21,11 @@ enum CoverSource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .directory: return "目录封面"
         case .ximalaya: return "喜马拉雅"
+        case .missevan: return "猫耳FM"
         case .qingting: return "蜻蜓FM"
         case .weread: return "微信读书"
         case .douban: return "豆瓣读书"
+        case .podcast: return "Apple 播客"
         case .baike: return "百度百科"
         case .sogou: return "搜狗图片"
         case .bing: return "必应图片"

@@ -68,7 +68,12 @@ enum ScrapeTargetPlanner {
             return !n.isEmpty && !LibraryScanner.isJunkDirectory(n) && !LibraryScanner.isAuxiliaryDirectoryName(n)
         }
         if !usable.isEmpty {
-            let volumeSet = !isAtSourceRoot && usable.allSatisfy { LibraryScanner.isVolumeOrContainerName($0.name) }
+            // 分卷/容器命名，或 ≥2 个分集子目录（纯数字 / 第N集 / ep01 等）→ 折叠为父目录 1 条目标
+            let hasVolumeName = usable.contains { LibraryScanner.isVolumeOrContainerName($0.name) }
+            let allVolumeOrEpisode = usable.allSatisfy {
+                LibraryScanner.isVolumeOrContainerName($0.name) || LibraryScanner.isEpisodePartDirectoryName($0.name)
+            }
+            let volumeSet = !isAtSourceRoot && allVolumeOrEpisode && (hasVolumeName || usable.count >= 2)
             if volumeSet {
                 let bookName = LibraryScanner.isVolumeOrContainerName(trimmedName)
                     ? LibraryScanner.effectiveBookName(folderName: trimmedName, dirPath: trimmedPath)
@@ -195,6 +200,22 @@ final class LibraryScanner {
     /// 分卷或常见音频容器子目录名。
     static func isVolumeOrContainerName(_ raw: String) -> Bool {
         isVolumeDirectoryName(raw) || isContainerDirectoryName(raw)
+    }
+
+    /// 分集子目录命名判定（纯逻辑，不改 `isVolumeDirectoryName` 既有语义）：
+    /// 纯数字 `001` / `12`、`第N集/回/章/话/节/段/部分`、`ep01` / `episode 2` 等。
+    /// 仅在分卷归并 / 刮削规划时作为「分集部分」补充判断，且同一父目录下需 ≥2 个才归并，
+    /// 避免单个分集目录或单个书名目录被误并入父级分类。
+    static func isEpisodePartDirectoryName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let compact = trimmed.lowercased().replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+        let patterns: [String] = [
+            "^[0-9]{1,4}$",
+            "^第[0-9一二三四五六七八九十百零]{1,6}(?:集|回|章|话|节|段|部分)$",
+            "^(?:ep|episode)[._-]?[0-9]{1,4}$"
+        ]
+        return patterns.contains { compact.range(of: $0, options: .regularExpression) != nil }
     }
 
     /// 命中分卷/容器目录名时，沿 `dirPath` 向上取最近的非分卷父目录名；否则原样返回。
@@ -418,8 +439,14 @@ private final class ScanState {
         // 书库根 / 分类目录根绝不归并
         guard !LibraryScanner.isRootDirId(dirId, sourceId: source.id) else { return false }
         guard !subdirs.isEmpty else { return false }
-        let named = subdirs.filter { LibraryScanner.isVolumeOrContainerName($0.name) }
-        let others = subdirs.filter { !LibraryScanner.isVolumeOrContainerName($0.name) }
+        let volumeNamed = subdirs.filter { LibraryScanner.isVolumeOrContainerName($0.name) }
+        let episodeNamed = subdirs.filter {
+            !LibraryScanner.isVolumeOrContainerName($0.name) && LibraryScanner.isEpisodePartDirectoryName($0.name)
+        }
+        // 分集目录（纯数字 / 第N集 / ep01）：仅当同层 ≥2 个、或已有分卷/容器命名目录时才一并归并
+        let named = (volumeNamed.isEmpty && episodeNamed.count < 2) ? volumeNamed : volumeNamed + episodeNamed
+        let namedKeys = Set(named.map { $0.id })
+        let others = subdirs.filter { !namedKeys.contains($0.id) }
         for sub in others {
             if Task.isCancelled { return false }
             let childId = LibraryScanner.childDirId(sub)

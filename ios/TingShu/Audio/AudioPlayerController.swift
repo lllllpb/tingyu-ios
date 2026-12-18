@@ -39,6 +39,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private var retryState = RetryState()
     private var retryTask: Task<Void, Never>?
+    /// 起播即预取下一集：同 generation 只触发一次，避免重复预取
+    private var preloadGeneration = -1
     private var outroArmed = false
     private var userPaused = false
     private var pausedBySystem = false
@@ -265,6 +267,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         Task { [weak self] in
             await self?.resolveAndPlay(item: item, source: source, startPos: startPos, generation: generation)
         }
+        // 阶段 E 提速：不等 ready，起播即后台预取/预解包下一集（同 generation 去重）
+        preloadNext()
     }
 
     /// 阶段 E 三层播放路径：
@@ -340,8 +344,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     // MARK: - FLV 解包（阶段 E）
 
-    /// 阶段 E 提速：当前集 FLV 解包只快速等 4 秒，超时立即回落 VLC 边下边播（不再傻等整集 45s 转圈）
-    private static let remuxFastWaitTimeout: TimeInterval = 4
+    /// 阶段 E 提速：当前集 FLV 解包只快速等 1.2 秒，超时立即回落 VLC 边下边播（不再傻等整集转圈）
+    private static let remuxFastWaitTimeout: TimeInterval = 1.2
     /// 预取下一集不着急，允许后台下完并预解包，连播切集 0ms
     private static let remuxPreloadTimeout: TimeInterval = 45
 
@@ -560,8 +564,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
         state.playing = backend.isPlaying
         updateNowPlaying()
         onEvent?("started", ["dur": state.dur])
-        // M1.1：预取移到 ready 之后，避免与当前集首播抢带宽
-        preloadNext()
     }
 
     private func handleTimeUpdate(pos: Double, dur: Double, token: UUID) {
@@ -907,6 +909,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
     // MARK: - 预取
 
     private func preloadNext() {
+        guard preloadGeneration != playGeneration else { return }
+        preloadGeneration = playGeneration
         guard let source = currentSource, source.type != .local else { return }
         let nextIndex = queueIndex + 1
         guard nextIndex < queue.count else { return }

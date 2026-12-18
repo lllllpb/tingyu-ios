@@ -69,6 +69,8 @@ final class AudiobookScraper: @unchecked Sendable {
     static let qingtingEndpoint = "https://search.qingting.fm/v3/search"
     static let wereadEndpoint = "https://weread.qq.com/web/search/global"
     static let doubanEndpoint = "https://book.douban.com/j/subject_suggest"
+    static let missevanEndpoint = "https://www.missevan.com/dramaapi/search"
+    static let podcastEndpoint = "https://itunes.apple.com/search"
 
     let timeout: TimeInterval
     private let session: URLSession
@@ -409,6 +411,118 @@ final class AudiobookScraper: @unchecked Sendable {
         return selectBest(usable, query: query, requireTitleMatch: false, minimumTrackCount: 0)
     }
 
+    // MARK: - 猫耳 FM（广播剧 / 有声剧：封面 / 简介 / 集数 / 分类 / 播放量）
+
+    func searchMissevan(candidates: [String]) async -> AudiobookHit? {
+        for (index, raw) in candidates.prefix(4).enumerated() {
+            if index > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+            let keyword = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !keyword.isEmpty else { continue }
+            guard let url = Self.endpointURL(Self.missevanEndpoint, query: [
+                URLQueryItem(name: "s", value: keyword),
+                URLQueryItem(name: "page", value: "1"),
+                URLQueryItem(name: "size", value: "6")
+            ]) else { continue }
+            guard let data = await fetchJSON(url: url, referer: "https://www.missevan.com/") else { continue }
+            if var hit = Self.selectMissevan(Self.parseMissevan(data), query: keyword) {
+                hit.query = keyword
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// 猫耳 FM 搜索解析：`info.Datas[]`（id / name / cover / abstract / catalog_name / author / type_name /
+    /// episodes / serialize / view_count）。
+    static func parseMissevan(_ data: Data) -> [AudiobookHit] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let info = obj["info"] as? [String: Any],
+              let datas = info["Datas"] as? [[String: Any]] else { return [] }
+        var out: [AudiobookHit] = []
+        for doc in datas {
+            let title = stripHTML(TingShuHTTP.toString(doc["name"]))
+            guard !title.isEmpty else { continue }
+            let episodeCount: Int = {
+                if let list = doc["episodes"] as? [Any] { return list.count }
+                return TingShuHTTP.toInt(doc["episodes"])
+            }()
+            let category = stripHTML(TingShuHTTP.toString(doc["catalog_name"] ?? doc["type_name"]))
+            // serialize 表示是否连载中：true=连载（未完），false=已完结
+            let finished: Bool? = doc["serialize"] == nil ? nil : !TingShuHTTP.toBool(doc["serialize"])
+            out.append(AudiobookHit(
+                source: .missevan,
+                title: title,
+                author: "",
+                narrator: stripHTML(TingShuHTTP.toString(doc["author"])),
+                desc: cleanDesc(TingShuHTTP.toString(doc["abstract"])),
+                category: category,
+                coverURL: normalizeCoverURL(TingShuHTTP.toString(doc["cover"])),
+                trackCount: episodeCount,
+                playCount: TingShuHTTP.toInt64(doc["view_count"]),
+                finished: finished,
+                albumId: TingShuHTTP.toString(doc["id"])
+            ))
+        }
+        return out
+    }
+
+    static func selectMissevan(_ hits: [AudiobookHit], query: String) -> AudiobookHit? {
+        selectBest(hits, query: query, requireTitleMatch: true, minimumTrackCount: 0)
+    }
+
+    // MARK: - Apple Podcasts（封面 / 主播 / 分类 / 集数）
+
+    func searchPodcast(candidates: [String]) async -> AudiobookHit? {
+        for (index, raw) in candidates.prefix(4).enumerated() {
+            if index > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+            let keyword = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !keyword.isEmpty else { continue }
+            guard let url = Self.endpointURL(Self.podcastEndpoint, query: [
+                URLQueryItem(name: "term", value: keyword),
+                URLQueryItem(name: "media", value: "podcast"),
+                URLQueryItem(name: "country", value: "us"),
+                URLQueryItem(name: "limit", value: "6")
+            ]) else { continue }
+            guard let data = await fetchJSON(url: url, referer: "https://podcasts.apple.com/") else { continue }
+            if var hit = Self.selectPodcast(Self.parsePodcast(data), query: keyword) {
+                hit.query = keyword
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Apple Podcasts 搜索解析：`results[]`（collectionName / artistName / artworkUrl600|artworkUrl100 /
+    /// trackCount / primaryGenreName）。
+    static func parsePodcast(_ data: Data) -> [AudiobookHit] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = obj["results"] as? [[String: Any]] else { return [] }
+        var out: [AudiobookHit] = []
+        for doc in results {
+            let title = stripHTML(TingShuHTTP.toString(doc["collectionName"] ?? doc["trackName"]))
+            guard !title.isEmpty else { continue }
+            let hd = TingShuHTTP.toString(doc["artworkUrl600"])
+            let art = hd.isEmpty
+                ? TingShuHTTP.toString(doc["artworkUrl100"] ?? doc["artworkUrl60"])
+                : hd
+            out.append(AudiobookHit(
+                source: .podcast,
+                title: title,
+                author: stripHTML(TingShuHTTP.toString(doc["artistName"])),
+                desc: cleanDesc(TingShuHTTP.toString(doc["description"] ?? doc["longDescription"] ?? "")),
+                category: stripHTML(TingShuHTTP.toString(doc["primaryGenreName"])),
+                coverURL: normalizeCoverURL(art),
+                trackCount: TingShuHTTP.toInt(doc["trackCount"]),
+                albumId: TingShuHTTP.toString(doc["collectionId"])
+            ))
+        }
+        return out
+    }
+
+    static func selectPodcast(_ hits: [AudiobookHit], query: String) -> AudiobookHit? {
+        selectBest(hits, query: query, requireTitleMatch: true, minimumTrackCount: 0)
+    }
+
     // MARK: - 选优（标题匹配度 + 集数/播放量权重，过滤噪音与短专辑/续集误命中）
 
     static func isNoiseTitle(_ raw: String) -> Bool {
@@ -569,7 +683,8 @@ final class AudiobookScraper: @unchecked Sendable {
         return cues.contains { text.contains($0) }
     }
 
-    /// 封面 URL 归一：`//` 补 `https:`、剥离 `!op_type=...` / `!200` 缩放尾缀、微信读书 `/s_` 升 `/t6_`、统一 https。
+    /// 封面 URL 归一：`//` 补 `https:`、剥离 `!op_type=...` / `!200` 缩放尾缀、微信读书 `/s_` 升 `/t6_`、
+    /// 豆瓣 `/view/subject/(s|m)/public/` 升 `/l/public/`、iTunes `100x100bb` 升 `600x600bb`、统一 https。
     static func normalizeCoverURL(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
@@ -580,6 +695,14 @@ final class AudiobookScraper: @unchecked Sendable {
         }
         if text.contains("/s_") {
             text = text.replacingOccurrences(of: "/s_", with: "/t6_")
+        }
+        // 豆瓣小图 → 大图
+        for size in ["s", "m"] {
+            text = text.replacingOccurrences(of: "/view/subject/\(size)/public/", with: "/view/subject/l/public/")
+        }
+        // Apple Podcasts 100x100 缩略图 → 600x600 方图
+        if text.contains("100x100bb") {
+            text = text.replacingOccurrences(of: "100x100bb", with: "600x600bb")
         }
         if text.lowercased().hasPrefix("http://") {
             text = "https://" + String(text.dropFirst("http://".count))

@@ -865,18 +865,22 @@ final class CoreLogicTests: XCTestCase {
     private final class ProviderProbe: @unchecked Sendable {
         var directoryCalls = 0
         var ximalayaCalls = 0
+        var missevanCalls = 0
         var qingtingCalls = 0
         var wereadCalls = 0
         var doubanCalls = 0
+        var podcastCalls = 0
         var baikeCalls = 0
         var sogouCalls = 0
         var bingCalls = 0
         var queries: [String] = []
         var directoryURL: String?
         var ximalayaHit: AudiobookHit?
+        var missevanHit: AudiobookHit?
         var qingtingHit: AudiobookHit?
         var wereadHit: AudiobookHit?
         var doubanHit: AudiobookHit?
+        var podcastHit: AudiobookHit?
         var baikeHit: BaikeHit?
         var sogou: [String] = []
         var bing: [String] = []
@@ -892,6 +896,10 @@ final class CoreLogicTests: XCTestCase {
                 probe.ximalayaCalls += 1
                 return probe.ximalayaHit
             },
+            missevanLookup: { [probe] _ in
+                probe.missevanCalls += 1
+                return probe.missevanHit
+            },
             qingtingLookup: { [probe] _ in
                 probe.qingtingCalls += 1
                 return probe.qingtingHit
@@ -903,6 +911,10 @@ final class CoreLogicTests: XCTestCase {
             doubanLookup: { [probe] _ in
                 probe.doubanCalls += 1
                 return probe.doubanHit
+            },
+            podcastLookup: { [probe] _ in
+                probe.podcastCalls += 1
+                return probe.podcastHit
             },
             baikeLookup: { [probe] _ in
                 probe.baikeCalls += 1
@@ -1609,7 +1621,7 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(hits.count, 1)
         XCTAssertEqual(hits.first?.source, .douban)
         XCTAssertEqual(hits.first?.author, "超级大坦克科比")
-        XCTAssertEqual(hits.first?.coverURL, "https://img3.doubanio.com/view/subject/s/public/s29203200.jpg")
+        XCTAssertEqual(hits.first?.coverURL, "https://img3.doubanio.com/view/subject/l/public/s29203200.jpg")
         let hit = AudiobookScraper.selectDouban(hits, query: "我的26岁女房客")
         XCTAssertEqual(hit?.author, "超级大坦克科比")
         // 无作者无封面的条目被过滤
@@ -2325,5 +2337,165 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("application/json"))
         XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("image/png"))
         XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("font/woff2"))
+    }
+
+    // MARK: - 阶段 E 反馈 2：分集子目录归并 / 猫耳FM / Apple 播客 / 封面尺寸
+
+    func testEpisodePartDirectoryNameClassificationAndMerge() async {
+        for name in ["1", "12", "001", "第1集", "第12回", "第3话", "第4节", "第5段", "第6部分", "第7章", "EP01", "ep_02", "Episode 3"] {
+            XCTAssertTrue(LibraryScanner.isEpisodePartDirectoryName(name), "应为分集: \(name)")
+        }
+        for name in ["我的26岁女房客", "书A", "音书", "有声", "封面", "12345", ""] {
+            XCTAssertFalse(LibraryScanner.isEpisodePartDirectoryName(name), "不应为分集: \(name)")
+        }
+        // 不改 isVolumeDirectoryName 既有语义
+        XCTAssertFalse(LibraryScanner.isVolumeDirectoryName("1"))
+        XCTAssertFalse(LibraryScanner.isVolumeDirectoryName("1984"))
+
+        let tree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-book", name: "赘婿", dir: true)],
+            "d-book": [
+                MediaItem(id: "d-e1", name: "第1话", dir: true),
+                MediaItem(id: "d-e2", name: "第2话", dir: true),
+                MediaItem(id: "d-e3", name: "第3话", dir: true)
+            ],
+            "d-e1": [MediaItem(id: "a1", name: "001.flv", dir: false, size: 100, ext: "flv")],
+            "d-e2": [MediaItem(id: "a2", name: "002.flv", dir: false, size: 100, ext: "flv")],
+            "d-e3": [MediaItem(id: "a3", name: "003.mp3", dir: false, size: 100, ext: "mp3")]
+        ]
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let merged = await LibraryScanner(listing: FakeListing(tree: tree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(merged.books.count, 1)
+        XCTAssertEqual(merged.books.first?.folderName, "赘婿")
+        XCTAssertEqual(merged.books.first?.trackCount, 3)
+        XCTAssertEqual(merged.books.first?.volumeDirs?.map { $0.name }, ["第1话", "第2话", "第3话"])
+
+        // 单个分集子目录不得被误并（仍按子目录独立成书）
+        let singleTree: [String: [MediaItem]] = [
+            "": [MediaItem(id: "d-book", name: "赘婿", dir: true)],
+            "d-book": [MediaItem(id: "d-e1", name: "第1话", dir: true)],
+            "d-e1": [MediaItem(id: "a1", name: "001.flv", dir: false, size: 100, ext: "flv")]
+        ]
+        let single = await LibraryScanner(listing: FakeListing(tree: singleTree)).scan(
+            root: LibraryRoot(id: "r1", sourceId: "s1", dirId: "", displayName: "书库"), source: source)
+        XCTAssertEqual(single.books.count, 1)
+        XCTAssertEqual(single.books.first?.dirId, "d-e1")
+        XCTAssertNil(single.books.first?.volumeDirs)
+
+        // 刮削规划：≥2 个分集子目录折叠为父目录 1 条；单个分集子目录不折叠
+        let crumbs = [
+            ScrapePlanCrumb(id: "", name: "夸克", path: ""),
+            ScrapePlanCrumb(id: "d-book", name: "赘婿", path: "音书/有声/赘婿")
+        ]
+        let plan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-book", currentName: "赘婿", currentPath: "音书/有声/赘婿",
+            subfolders: [
+                ScrapePlanFolder(id: "d-e1", name: "第1话", path: "音书/有声/赘婿/第1话"),
+                ScrapePlanFolder(id: "d-e2", name: "第2话", path: "音书/有声/赘婿/第2话")
+            ], breadcrumbs: crumbs)
+        XCTAssertEqual(plan, [ScrapePlanTarget(id: "d-book", name: "赘婿", path: "音书/有声/赘婿")])
+
+        let singlePlan = ScrapeTargetPlanner.plan(
+            sourceId: "s1", currentId: "d-book", currentName: "赘婿", currentPath: "音书/有声/赘婿",
+            subfolders: [ScrapePlanFolder(id: "d-e1", name: "第1话", path: "音书/有声/赘婿/第1话")],
+            breadcrumbs: crumbs)
+        XCTAssertEqual(singlePlan.map { $0.id }, ["d-e1"])
+    }
+
+    func testMissevanAndPodcastParsingCoverSizesAndSources() throws {
+        let mv = """
+        {"success":true,"info":{"Datas":[{"id":20948,"name":"赘婿广播剧","cover":"https://static.maoercdn.com/dramacovers/a.jpg","abstract":"<p>简介</p>","author":"制作组甲","type_name":"广播剧","catalog_name":"中文广播剧","serialize":true,"view_count":237558,"episodes":[{"id":1,"name":"第一期"},{"id":2,"name":"第二期"}]}]}}
+        """
+        let mhits = AudiobookScraper.parseMissevan(Data(mv.utf8))
+        XCTAssertEqual(mhits.count, 1)
+        XCTAssertEqual(mhits.first?.source, .missevan)
+        XCTAssertEqual(mhits.first?.title, "赘婿广播剧")
+        XCTAssertEqual(mhits.first?.narrator, "制作组甲")
+        XCTAssertEqual(mhits.first?.category, "中文广播剧")
+        XCTAssertEqual(mhits.first?.coverURL, "https://static.maoercdn.com/dramacovers/a.jpg")
+        XCTAssertEqual(mhits.first?.trackCount, 2)
+        XCTAssertEqual(mhits.first?.playCount, 237558)
+        XCTAssertEqual(mhits.first?.finished, false)
+        XCTAssertEqual(mhits.first?.albumId, "20948")
+        XCTAssertEqual(
+            AudiobookScraper.selectMissevan(mhits + [AudiobookHit(source: .missevan, title: "别的剧")], query: "赘婿广播剧")?.title,
+            "赘婿广播剧"
+        )
+
+        let pc = """
+        {"resultCount":2,"results":[{"collectionName":"赘婿 有声书","artistName":"主播乙","artworkUrl100":"https://is1.mzstatic.com/image/thumb/a/100x100bb.jpg","trackCount":120,"primaryGenreName":"Arts","collectionId":1543565505},{"collectionName":"别的","artistName":"x","artworkUrl600":"https://is1.mzstatic.com/image/thumb/b/600x600bb.jpg","trackCount":3,"primaryGenreName":"Books"}]}
+        """
+        let phits = AudiobookScraper.parsePodcast(Data(pc.utf8))
+        XCTAssertEqual(phits.count, 2)
+        XCTAssertEqual(phits.first?.source, .podcast)
+        XCTAssertEqual(phits.first?.title, "赘婿 有声书")
+        XCTAssertEqual(phits.first?.author, "主播乙")
+        XCTAssertEqual(phits.first?.coverURL, "https://is1.mzstatic.com/image/thumb/a/600x600bb.jpg")
+        XCTAssertEqual(phits.first?.trackCount, 120)
+        XCTAssertEqual(phits.first?.category, "Arts")
+        XCTAssertEqual(AudiobookScraper.selectPodcast(phits, query: "赘婿 有声书")?.author, "主播乙")
+
+        // 图尺寸升级：豆瓣 s/m → l、iTunes 100x100bb → 600x600bb；旧规则保持
+        XCTAssertEqual(
+            AudiobookScraper.normalizeCoverURL("https://img3.doubanio.com/view/subject/s/public/s29203200.jpg"),
+            "https://img3.doubanio.com/view/subject/l/public/s29203200.jpg"
+        )
+        XCTAssertEqual(
+            AudiobookScraper.normalizeCoverURL("https://img3.doubanio.com/view/subject/m/public/s29203200.jpg"),
+            "https://img3.doubanio.com/view/subject/l/public/s29203200.jpg"
+        )
+        XCTAssertEqual(
+            AudiobookScraper.normalizeCoverURL("https://is1.mzstatic.com/image/thumb/a/100x100bb.jpg"),
+            "https://is1.mzstatic.com/image/thumb/a/600x600bb.jpg"
+        )
+        XCTAssertEqual(AudiobookScraper.normalizeCoverURL("//a.xmcdn.com/x.jpg!op_type=3"), "https://a.xmcdn.com/x.jpg")
+
+        // 新 CoverSource：rawValue 编解码与显示名
+        XCTAssertEqual(CoverSource(rawValue: "missevan"), .missevan)
+        XCTAssertEqual(CoverSource(rawValue: "podcast"), .podcast)
+        XCTAssertEqual(CoverSource.missevan.displayName, "猫耳FM")
+        XCTAssertEqual(CoverSource.podcast.displayName, "Apple 播客")
+        XCTAssertEqual(try JSONDecoder().decode(CoverSource.self, from: JSONEncoder().encode(CoverSource.missevan)), .missevan)
+        XCTAssertEqual(try JSONDecoder().decode(CoverSource.self, from: JSONEncoder().encode(CoverSource.podcast)), .podcast)
+    }
+
+    func testCoverScraperMissevanAndPodcastChain() async {
+        let probe = ProviderProbe()
+        probe.missevanHit = AudiobookHit(
+            source: .missevan, title: "赘婿", narrator: "制作组甲", desc: "猫耳简介",
+            category: "中文广播剧", coverURL: "https://img.example.com/me.jpg", trackCount: 3
+        )
+        probe.wereadHit = AudiobookHit(source: .weread, title: "赘婿", author: "愤怒的香蕉")
+        let out1 = await makeCoverScraper(probe).scrape(book: Book(sourceId: "s1", dirId: "d1", folderName: "赘婿", title: "赘婿"))
+        XCTAssertEqual(out1.coverSource, .missevan)
+        XCTAssertEqual(out1.coverURL, "https://img.example.com/me.jpg")
+        XCTAssertEqual(out1.narrator, "制作组甲")
+        XCTAssertEqual(out1.author, "愤怒的香蕉")
+        XCTAssertEqual(out1.metaSource, "missevan")
+        XCTAssertEqual(out1.category, "中文广播剧")
+        XCTAssertEqual(probe.ximalayaCalls, 1)
+        XCTAssertEqual(probe.missevanCalls, 1)
+        XCTAssertEqual(probe.qingtingCalls, 0)
+        XCTAssertEqual(probe.wereadCalls, 1)
+        XCTAssertEqual(probe.podcastCalls, 0)
+        XCTAssertEqual(probe.baikeCalls, 0)
+
+        // 主链全空 → 微信读书 / 豆瓣无 → Apple 播客补封面（在百度百科之前）
+        let probe2 = ProviderProbe()
+        probe2.podcastHit = AudiobookHit(
+            source: .podcast, title: "赘婿", author: "主播乙",
+            category: "Arts", coverURL: "https://img.example.com/pod.jpg", trackCount: 10
+        )
+        let out2 = await makeCoverScraper(probe2).scrape(book: Book(sourceId: "s1", dirId: "d2", folderName: "赘婿", title: "赘婿"))
+        XCTAssertEqual(out2.coverSource, .podcast)
+        XCTAssertEqual(out2.coverURL, "https://img.example.com/pod.jpg")
+        XCTAssertEqual(out2.author, "主播乙")
+        XCTAssertEqual(out2.category, "Arts")
+        XCTAssertEqual(out2.metaSource, "podcast")
+        XCTAssertEqual(probe2.missevanCalls, 1)
+        XCTAssertEqual(probe2.qingtingCalls, 1)
+        XCTAssertEqual(probe2.podcastCalls, 1)
+        XCTAssertEqual(probe2.baikeCalls, 0)
     }
 }

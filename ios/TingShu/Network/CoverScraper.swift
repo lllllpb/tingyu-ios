@@ -22,8 +22,8 @@ struct CoverScrapeOutcome: Equatable, Sendable {
 
 /// 有声书刮削链（单步超时 ≤ 8s，失败静默降级）：
 /// 1. 目录内自带封面（directory）；即便命中仍继续补刮文本元数据
-/// 2. 有声书主链：喜马拉雅 → 蜻蜓 FM（演播 / 简介 / 分类 / 标签 / 高清方封）
-/// 3. 缺原著作者或缺封面时：微信读书 → 豆瓣读书 → 百度百科
+/// 2. 有声书主链：喜马拉雅 → 猫耳 FM → 蜻蜓 FM（演播 / 简介 / 分类 / 标签 / 高清方封）
+/// 3. 缺原著作者或缺封面时：微信读书 → 豆瓣读书 → Apple 播客 → 百度百科
 /// 4. 封面兜底：搜狗 → 必应 → 矢量书封
 final class CoverScraper: @unchecked Sendable {
     static let stepTimeout: TimeInterval = 8
@@ -42,9 +42,11 @@ final class CoverScraper: @unchecked Sendable {
 
     let directoryProvider: @Sendable (Book) async -> String?
     let ximalayaLookup: @Sendable ([String]) async -> AudiobookHit?
+    let missevanLookup: @Sendable ([String]) async -> AudiobookHit?
     let qingtingLookup: @Sendable ([String]) async -> AudiobookHit?
     let wereadLookup: @Sendable ([String]) async -> AudiobookHit?
     let doubanLookup: @Sendable ([String]) async -> AudiobookHit?
+    let podcastLookup: @Sendable ([String]) async -> AudiobookHit?
     let baikeLookup: @Sendable ([String]) async -> BaikeHit?
     let sogouSearch: @Sendable (String) async -> [String]?
     let bingSearch: @Sendable (String) async -> [String]?
@@ -53,9 +55,11 @@ final class CoverScraper: @unchecked Sendable {
     init(
         directoryProvider: (@Sendable (Book) async -> String?)? = nil,
         ximalayaLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
+        missevanLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
         qingtingLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
         wereadLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
         doubanLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
+        podcastLookup: (@Sendable ([String]) async -> AudiobookHit?)? = nil,
         baikeLookup: (@Sendable ([String]) async -> BaikeHit?)? = nil,
         sogouSearch: (@Sendable (String) async -> [String]?)? = nil,
         bingSearch: (@Sendable (String) async -> [String]?)? = nil
@@ -65,6 +69,9 @@ final class CoverScraper: @unchecked Sendable {
         self.ximalayaLookup = ximalayaLookup ?? { candidates in
             await audiobook.searchXimalaya(candidates: candidates)
         }
+        self.missevanLookup = missevanLookup ?? { candidates in
+            await audiobook.searchMissevan(candidates: candidates)
+        }
         self.qingtingLookup = qingtingLookup ?? { candidates in
             await audiobook.searchQingting(candidates: candidates)
         }
@@ -73,6 +80,9 @@ final class CoverScraper: @unchecked Sendable {
         }
         self.doubanLookup = doubanLookup ?? { candidates in
             await audiobook.searchDouban(candidates: candidates)
+        }
+        self.podcastLookup = podcastLookup ?? { candidates in
+            await audiobook.searchPodcast(candidates: candidates)
         }
         let baike = BaikeScraper(timeout: Self.stepTimeout)
         self.baikeLookup = baikeLookup ?? { candidates in
@@ -117,14 +127,16 @@ final class CoverScraper: @unchecked Sendable {
             outcome.coverSource = .directory
         }
 
-        // 2) 有声书主链：喜马拉雅 → 蜻蜓 FM
+        // 2) 有声书主链：喜马拉雅 → 猫耳 FM → 蜻蜓 FM
         if let hit = await limited(Self.metaTimeout, { await self.ximalayaLookup(candidates) }) {
+            applyAudiobook(hit, to: &outcome)
+        } else if let hit = await limited(Self.metaTimeout, { await self.missevanLookup(candidates) }) {
             applyAudiobook(hit, to: &outcome)
         } else if let hit = await limited(Self.metaTimeout, { await self.qingtingLookup(candidates) }) {
             applyAudiobook(hit, to: &outcome)
         }
 
-        // 3) 缺原著作者 / 缺封面：微信读书 → 豆瓣读书 → 百度百科
+        // 3) 缺原著作者 / 缺封面：微信读书 → 豆瓣读书 → Apple 播客 → 百度百科
         if needsTextFill(outcome),
            let weread = await limited(Self.metaTimeout, { await self.wereadLookup(candidates) }) {
             if outcome.author?.isEmpty ?? true, let a = Self.nonEmpty(weread.author) { outcome.author = a }
@@ -143,6 +155,17 @@ final class CoverScraper: @unchecked Sendable {
             if outcome.coverURL.isEmpty, Self.isValidRemoteURL(hit.coverURL) {
                 outcome.coverURL = hit.coverURL
                 outcome.coverSource = .douban
+            }
+            if outcome.metaSource == nil { outcome.metaSource = hit.source.rawValue }
+            if outcome.matchedQuery == nil, !hit.query.isEmpty { outcome.matchedQuery = hit.query }
+        }
+        if needsTextFill(outcome),
+           let hit = await limited(Self.metaTimeout, { await self.podcastLookup(candidates) }) {
+            if outcome.author?.isEmpty ?? true, let a = Self.nonEmpty(hit.author) { outcome.author = a }
+            if outcome.category?.isEmpty ?? true, let c = Self.nonEmpty(hit.category) { outcome.category = c }
+            if outcome.coverURL.isEmpty, Self.isValidRemoteURL(hit.coverURL) {
+                outcome.coverURL = hit.coverURL
+                outcome.coverSource = .podcast
             }
             if outcome.metaSource == nil { outcome.metaSource = hit.source.rawValue }
             if outcome.matchedQuery == nil, !hit.query.isEmpty { outcome.matchedQuery = hit.query }

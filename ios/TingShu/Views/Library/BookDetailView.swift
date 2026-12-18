@@ -1,13 +1,11 @@
 import SwiftUI
 
 private enum BookDetailTab: String, CaseIterable {
-    case info
     case chapters
     case files
 
     var title: String {
         switch self {
-        case .info: return "信息"
         case .chapters: return "章节"
         case .files: return "文件"
         }
@@ -16,7 +14,7 @@ private enum BookDetailTab: String, CaseIterable {
 
 /// 书籍详情页（阶段 C 参照清爽玻璃态截图；阶段 E 增加章节缓存 SWR / 上次播放自动定位 / 自定义封面）。
 /// 顶部返回 + 右药丸（重新刮削 / 更多）；居中大圆角方封（点击设自定义封面）+ 粗体书名 + 副标 + 全宽「继续播放 · 第 N 集」；
-/// 药丸分段（信息 | 章节 | 文件）：章节列表 `LazyVStack` + 预计算编号，仅可见行观察播放器，避免 0.5s 进度刷新拖垮主线程。
+/// 药丸分段（章节 | 文件）：章节列表 `LazyVStack` + 预计算编号，仅可见行观察播放器，避免 0.5s 进度刷新拖垮主线程。
 @MainActor
 struct BookDetailView: View {
     let bookId: String
@@ -53,19 +51,7 @@ struct BookDetailView: View {
                         .task(id: bookId) {
                             await reloadChapters(forceRefresh: false)
                             await MainActor.run {
-                                focusResume(proxy, animated: false)
-                            }
-                        }
-                        .onChange(of: chapters.count) { _ in
-                            refreshResumePosition()
-                            focusResume(proxy, animated: true)
-                        }
-                        .onChange(of: sortDescending) { _ in
-                            focusResume(proxy, animated: true)
-                        }
-                        .onChange(of: tab) { newValue in
-                            if newValue == .chapters {
-                                focusResume(proxy, animated: false)
+                                focusResume(proxy)
                             }
                         }
                         .sheet(item: $customCoverBook) { target in
@@ -309,123 +295,11 @@ struct BookDetailView: View {
     @ViewBuilder
     private func tabContent(_ book: Book, _ p: ThemePalette, proxy: ScrollViewProxy) -> some View {
         switch tab {
-        case .info:
-            infoTab(book, p)
         case .chapters:
             chaptersTab(book, p, proxy: proxy)
         case .files:
             filesTab(book, p)
         }
-    }
-
-    // MARK: - 信息
-
-    private func infoTab(_ book: Book, _ p: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("元数据来源")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(p.text3)
-                Text(sourceDisplayName(book))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(p.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(p.accentTint))
-                Spacer(minLength: 0)
-            }
-
-            VStack(spacing: 0) {
-                infoRow("书名", book.displayTitle, p)
-                if !book.author.isEmpty {
-                    dividerRow(p)
-                    infoRow("原著作者", book.author, p)
-                }
-                if !book.narrator.isEmpty {
-                    dividerRow(p)
-                    infoRow("演播 / 主播", book.narrator, p)
-                }
-                if let category = book.category, !category.isEmpty {
-                    dividerRow(p)
-                    infoRow("分类", category, p)
-                }
-                if let finished = book.isFinished {
-                    dividerRow(p)
-                    infoRow("状态", finished ? "已完结" : "连载中", p)
-                }
-                if let tags = book.tags, !tags.isEmpty {
-                    dividerRow(p)
-                    infoRow("标签", tags.joined(separator: " / "), p)
-                }
-                dividerRow(p)
-                infoRow("集数", trackSummary(book), p)
-            }
-            .padding(.horizontal, 14)
-            .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-
-            if !book.desc.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("简介")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(p.text3)
-                    Text(book.desc)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(p.text2)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-            }
-
-            Button {
-                beginRename(book)
-            } label: {
-                Label("改名重刮", systemImage: "pencil")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(p.accent)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Capsule().fill(p.accentTint))
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func sourceDisplayName(_ book: Book) -> String {
-        if let raw = book.metaSource, let source = CoverSource(rawValue: raw), source != .vector {
-            return source.displayName
-        }
-        return book.coverSource.displayName
-    }
-
-    private func trackSummary(_ book: Book) -> String {
-        if let volumes = book.volumeDirs, !volumes.isEmpty {
-            return "共 \(book.trackCount) 集 · \(volumes.count) 卷"
-        }
-        return "共 \(book.trackCount) 集"
-    }
-
-    private func dividerRow(_ p: ThemePalette) -> some View {
-        Divider().overlay(p.line).padding(.vertical, 1)
-    }
-
-    private func infoRow(_ title: String, _ value: String, _ p: ThemePalette) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(p.text3)
-                .frame(width: 78, alignment: .leading)
-            Text(value.isEmpty ? "—" : value)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(p.text)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.vertical, 11)
     }
 
     // MARK: - 章节
@@ -457,7 +331,7 @@ struct BookDetailView: View {
 
                 if resumePosition != nil, total > 0 {
                     Button {
-                        focusResume(proxy, animated: true)
+                        focusResume(proxy)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down.to.line")
@@ -548,12 +422,13 @@ struct BookDetailView: View {
                         }
                         .id(scrollId(display: display))
                         if display < visibleCount - 1 {
-                            Divider().overlay(p.line).padding(.leading, 44)
+                            Divider().overlay(p.line).padding(.leading, 52)
                         }
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
                 .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                .shadow(color: p.shadowSoft, radius: 10, x: 0, y: 4)
 
                 if collapsed && total > visibleCount {
                     Button {
@@ -754,9 +629,9 @@ struct BookDetailView: View {
     }
 
     /// 自动滚动到上次播放 / 正在播放的一集（倒序、折叠时同样准确）：
-    /// 大列表 LazyVStack 单次滚动容易落不准——先无动画跳到目标，约 120ms 后再带短动画校准居中；
-    /// 同时给命中行触发约 1.8s 的强调脉冲高亮，随后淡回常驻高亮。
-    private func focusResume(_ proxy: ScrollViewProxy, animated: Bool) {
+    /// 仅首次进入（`.task`）与「定位上次」按钮触发；大列表 LazyVStack 先无动画跳到目标，
+    /// 下一帧再用短动画 `scrollTo(anchor: .center)` 校准一次；命中行触发约 1.8s 脉冲高亮后淡回常驻高亮。
+    private func focusResume(_ proxy: ScrollViewProxy) {
         refreshResumePosition()
         guard tab == .chapters, let pos = resumePosition, !chapters.isEmpty else { return }
         let total = chapters.count
@@ -770,13 +645,11 @@ struct BookDetailView: View {
         highlightedChapterKey = pulseKey
         Task { @MainActor in
             // 折叠展开需要一帧布局；第一跳无动画直接定位
-            try? await Task.sleep(nanoseconds: 140_000_000)
+            try? await Task.sleep(nanoseconds: 60_000_000)
             proxy.scrollTo(id, anchor: .center)
-            if animated {
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    proxy.scrollTo(id, anchor: .center)
-                }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            withAnimation(.snappy(duration: 0.28)) {
+                proxy.scrollTo(id, anchor: .center)
             }
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             if highlightedChapterKey == pulseKey {
@@ -993,69 +866,75 @@ private struct ChapterRowView: View {
 
     @EnvironmentObject private var player: AudioPlayerController
 
+    private let rowShape = RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous)
+
     var body: some View {
         let playing = isPlaying
+        let selected = isResume || playing
         Button(action: onTap) {
             HStack(spacing: 12) {
                 Text("\(number)")
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(playing || isResume ? palette.accent : palette.text3)
-                    .frame(width: 24, alignment: .trailing)
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(selected ? palette.onAccent : palette.text3)
+                    .frame(width: 30, height: 26)
+                    .background(Capsule().fill(selected ? palette.accent : palette.card2))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
-                        .font(.system(size: 14.5, weight: playing || isResume ? .semibold : .medium))
-                        .foregroundStyle(playing ? palette.accent : palette.text)
+                        .font(.system(size: 14.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? palette.accent : palette.text)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
-                        if isLastPlayed {
-                            Text("上次听到")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(palette.accentTint))
-                        }
-                        Text(subtitle)
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.text3)
-                            .lineLimit(1)
-                    }
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.text3)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: isLastPlayed ? "bookmark.fill" : "headphones")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(playing || isLastPlayed || isResume ? palette.accent : palette.text3.opacity(0.55))
+                trailingAccessory(playing: playing)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 10)
             .background(
-                RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous)
-                    .fill(rowFill)
+                rowShape
+                    .fill(selected ? palette.accentTint2 : Color.clear)
             )
             .overlay(alignment: .leading) {
-                if isResume {
+                if selected {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(palette.accent)
-                        .frame(width: 3)
-                        .padding(.vertical, 8)
+                        .frame(width: 4)
+                        .padding(.vertical, 7)
                 }
             }
             .overlay {
-                if isPulsing {
-                    RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous)
-                        .strokeBorder(palette.accent.opacity(0.65), lineWidth: 1.5)
-                }
+                rowShape
+                    .strokeBorder(
+                        palette.accent.opacity(isPulsing ? 1 : (selected ? 0.55 : 0)),
+                        lineWidth: isPulsing ? 2 : 1.5
+                    )
             }
-            .animation(.easeInOut(duration: 0.35), value: isPulsing)
+            .shadow(color: isPulsing ? palette.accent.opacity(0.32) : .clear, radius: 8, x: 0, y: 0)
+            .animation(.easeInOut(duration: 0.3), value: isPulsing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    private var rowFill: Color {
-        if isPulsing { return palette.accent.opacity(0.18) }
-        if isResume { return palette.accentTint.opacity(0.55) }
-        return Color.clear
+    @ViewBuilder
+    private func trailingAccessory(playing: Bool) -> some View {
+        if playing {
+            EQBarsView(color: palette.accent)
+        } else if isLastPlayed {
+            Text("上次听到")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(palette.accentTint))
+        } else {
+            Image(systemName: "headphones")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.text3.opacity(0.55))
+        }
     }
 
     private var isPlaying: Bool {

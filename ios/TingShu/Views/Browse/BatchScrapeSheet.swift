@@ -6,7 +6,8 @@ struct ScrapeTarget: Identifiable, Hashable {
     var path: String
 }
 
-/// 批量刮削面板：逐行显示 `搜索中… / ✓ 书名 / 用原名`，支持「清空重刮」。
+/// 批量刮削面板：打开先勾选要刮削的目录（默认全选），逐行显示 `搜索中… / ✓ 书名 / 用原名`，
+/// 支持「全选 / 清空」与只清选中项再刮（「清空重刮」）。
 @MainActor
 struct BatchScrapeSheet: View {
     let sourceId: String
@@ -26,9 +27,14 @@ struct BatchScrapeSheet: View {
     }
 
     @State private var states: [String: RowState] = [:]
+    @State private var selectedIds: Set<String> = []
+    @State private var didInitSelection = false
     @State private var running = false
-    @State private var started = false
     @State private var summary: String?
+
+    private var selectedTargets: [ScrapeTarget] {
+        targets.filter { selectedIds.contains($0.id) }
+    }
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -59,24 +65,59 @@ struct BatchScrapeSheet: View {
         }
         .background(p.bg.ignoresSafeArea())
         .onAppear {
-            if !started {
-                started = true
-                start()
+            if !didInitSelection {
+                didInitSelection = true
+                selectedIds = Set(targets.map { $0.id })
             }
         }
     }
 
     private func header(_ p: ThemePalette) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("批量刮削")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(p.text)
-                Text("\(targets.count) 个目录 · 多源有声书刮削（喜马拉雅 / 蜻蜓 FM / 微信读书 / 豆瓣 / 百度百科）")
+                Text("\(targets.count) 个目录 · 多源有声书刮削（喜马拉雅 / 猫耳FM / 蜻蜓 FM / 微信读书 / 豆瓣 / Apple 播客 / 百度百科）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(p.text3)
+                HStack(spacing: 8) {
+                    Button {
+                        selectedIds = Set(targets.map { $0.id })
+                    } label: {
+                        Text("全选")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(p.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.accentTint))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(running || targets.isEmpty || selectedIds.count == targets.count)
+                    .opacity(running || targets.isEmpty || selectedIds.count == targets.count ? 0.45 : 1)
+
+                    Button {
+                        selectedIds.removeAll()
+                    } label: {
+                        Text("清空")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(p.text2)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.card))
+                            .overlay(Capsule().strokeBorder(p.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(running || selectedIds.isEmpty)
+                    .opacity(running || selectedIds.isEmpty ? 0.45 : 1)
+
+                    Text("已选 \(selectedIds.count)/\(targets.count)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.text2)
+                }
+                .padding(.top, 2)
             }
-            Spacer()
+            Spacer(minLength: 0)
             Button {
                 dismiss()
             } label: {
@@ -95,7 +136,20 @@ struct BatchScrapeSheet: View {
     }
 
     private func row(_ target: ScrapeTarget, _ p: ThemePalette) -> some View {
-        HStack(spacing: 10) {
+        let selected = selectedIds.contains(target.id)
+        return HStack(spacing: 10) {
+            Button {
+                toggleSelection(target.id)
+            } label: {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(selected ? p.accent : p.line2)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(running)
+            .accessibilityLabel(selected ? "取消选择 \(target.name)" : "选择 \(target.name)")
+
             VStack(alignment: .leading, spacing: 2) {
                 Text(target.name)
                     .font(.system(size: 14, weight: .medium))
@@ -110,8 +164,24 @@ struct BatchScrapeSheet: View {
             statusIcon(target, p)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
-        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .background(
+            RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous)
+                .fill(selected ? p.accentTint : p.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous)
+                .strokeBorder(selected ? p.accent.opacity(0.45) : p.line, lineWidth: 1)
+        )
+        .opacity(selected || running ? 1 : 0.7)
+    }
+
+    private func toggleSelection(_ id: String) {
+        guard !running else { return }
+        if selectedIds.contains(id) {
+            selectedIds.remove(id)
+        } else {
+            selectedIds.insert(id)
+        }
     }
 
     @ViewBuilder
@@ -146,11 +216,13 @@ struct BatchScrapeSheet: View {
     }
 
     private func footer(_ p: ThemePalette) -> some View {
-        HStack(spacing: 10) {
+        let count = selectedTargets.count
+        let disabled = running || count == 0
+        return HStack(spacing: 10) {
             Button {
                 clearAndRescrape()
             } label: {
-                Text("清空重刮")
+                Text("清空重刮 (\(count))")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(p.text2)
                     .frame(maxWidth: .infinity)
@@ -159,13 +231,13 @@ struct BatchScrapeSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .disabled(running || targets.isEmpty)
-            .opacity(running || targets.isEmpty ? 0.45 : 1)
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
 
             Button {
-                dismiss()
+                start()
             } label: {
-                Text(running ? "刮削中…" : "完成")
+                Text(running ? "刮削中…" : "开始刮削 (\(count))")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(p.onAccent)
                     .frame(maxWidth: .infinity)
@@ -173,6 +245,8 @@ struct BatchScrapeSheet: View {
                     .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.accent))
             }
             .buttonStyle(.plain)
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
         }
         .padding(.horizontal, 18)
         .padding(.top, 10)
@@ -183,16 +257,18 @@ struct BatchScrapeSheet: View {
     // MARK: - 刮削流程
 
     private func start() {
-        guard !running, !targets.isEmpty else { return }
+        guard !running else { return }
+        let batch = selectedTargets
+        guard !batch.isEmpty else { return }
         running = true
         summary = nil
         var initial: [String: RowState] = [:]
-        for target in targets { initial[target.id] = .pending }
+        for target in batch { initial[target.id] = .pending }
         states = initial
         Task {
             var okCount = 0
             var failCount = 0
-            for target in targets {
+            for target in batch {
                 states[target.id] = .scraping
                 let outcome = await env.library.scrapeAlbumTarget(
                     sourceId: sourceId,
@@ -222,7 +298,9 @@ struct BatchScrapeSheet: View {
 
     private func clearAndRescrape() {
         guard !running else { return }
-        for target in targets {
+        let batch = selectedTargets
+        guard !batch.isEmpty else { return }
+        for target in batch {
             store.removeAlbumMeta(srcId: sourceId, folderId: target.id)
         }
         start()

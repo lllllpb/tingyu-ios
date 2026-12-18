@@ -103,10 +103,13 @@ final class VLCPlayerBackend: NSObject, AudioBackend, VLCMediaPlayerDelegate {
 
         let media = VLCMedia(url: url)
         media.addOption(":no-video")
-        media.addOption(":network-caching=1500")
+        // 阶段 E 提速：起播/缓冲缓存从 1500ms 降到 350ms，并关闭时钟抖动/同步等待
+        media.addOption(":network-caching=350")
         media.addOption(":http-reconnect")
+        media.addOption(":clock-jitter=0")
+        media.addOption(":clock-synchro=0")
         if url.isFileURL {
-            media.addOption(":file-caching=1500")
+            media.addOption(":file-caching=350")
         }
         armStartWatchdog()
         player.media = media
