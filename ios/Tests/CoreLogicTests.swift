@@ -2644,4 +2644,105 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(probe2.podcastCalls, 1)
         XCTAssertEqual(probe2.baikeCalls, 0)
     }
+
+    // MARK: - 阶段 F：书名清洗 / 候选 / 匹配 / Cookie 容错（137 目录真实命名）
+
+    func testCleanBookTitleRealFolderNames() {
+        let cases: [(String, String)] = [
+            ("魔道祖师｜猫耳FM出品｜北斗企鹅工作室", "魔道祖师"),
+            ("猎罪者（付费版）丨紫襟", "猎罪者"),
+            ("藏地密码｜何马著｜紫襟演播", "藏地密码"),
+            ("圣斗士星矢(合集)", "圣斗士星矢"),
+            ("明朝那些事儿有声书【转存即听】", "明朝那些事儿"),
+            ("藏地密码｜何马著｜艾宝良播讲", "藏地密码"),
+            ("[有声小说]赘婿【愤怒的香蕉著，剧舞吧雅居播讲】持续更新", "赘婿"),
+            ("盗墓笔记｜南派三叔｜演播周建龙｜", "盗墓笔记"),
+            ("牧神记丨宅猪丨领先声创", "牧神记"),
+            ("康熙大帝｜二月河｜纪涵邦(1)", "康熙大帝"),
+            ("剑来有声书1-7季", "剑来"),
+            ("大明锦衣卫(锦衣镇山河)丨历史悬疑多人剧", "大明锦衣卫"),
+            ("黑道悲情【1-2部】【作者：孔二狗】【周建龙播讲】(1)", "黑道悲情"),
+            ("法相仙途（修仙巨作）", "法相仙途"),
+            ("年餘慶 有声剧 全1479集", "年餘慶"),
+            ("L龙族@沈念如&云天河播讲（多人剧）699", "L龙族"),
+            ("斗罗大陆4终极斗罗", "斗罗大陆4终极斗罗"),
+            ("酒神(阴阳冕)【作者：唐家三少 主播：紫月】", "酒神"),
+            ("麻衣神算子【作者：骑马钓鱼 主播：紫襟】", "麻衣神算子"),
+            ("诛仙-有声小说全集", "诛仙"),
+            ("星辰变丨我吃西红柿丨喜道公子", "星辰变"),
+            ("鬼吹灯有声读物", "鬼吹灯"),
+            ("民调局异闻录之勉传《两汉风云》丨小川说书", "民调局异闻录之勉传"),
+            ("坏蛋是怎样炼成的｜六道｜演播家鑫", "坏蛋是怎样炼成的"),
+            ("卑鄙的圣人：曹操（文涛版）", "卑鄙的圣人：曹操"),
+            ("茅山后裔1-6部【作者：大力金刚掌 主播：青雪】", "茅山后裔"),
+            ("将夜｜玄幻文｜酸闲人田不辣播讲", "将夜"),
+            ("余罪：我的刑侦笔记", "余罪：我的刑侦笔记"),
+            ("官神丨何常在丨呵壁问天", "官神"),
+            ("大主宰【作者：天蚕土豆 主播：原野】", "大主宰"),
+            ("《我的26岁女房客》著：超级大坦克科比 播：头陀渊 1013集完", "我的26岁女房客"),
+            ("黄金瞳丨播讲-刘忙", "黄金瞳"),
+            ("斗罗大陆3龙王传说", "斗罗大陆3龙王传说"),
+            ("龙族（有声的紫襟）", "龙族"),
+            ("莽荒纪｜我吃西红柿｜流逝演播", "莽荒纪"),
+            ("斗破苍穹【暮玖Ayla】（完本）", "斗破苍穹"),
+            ("希蕊电台全集", "希蕊电台"),
+            ("斗罗大陆2绝世唐门", "斗罗大陆2绝世唐门"),
+            ("G 丨诡-秘-之-主丨8082 丨多人有声剧丨西方奇幻克苏鲁【52】", "诡秘之主"),
+            ("大主宰丨天蚕土豆丨原野", "大主宰"),
+            ("鬼吹灯｜天下霸唱｜周建龙播讲", "鬼吹灯"),
+            ("最强兵王｜福海｜播讲北冥出品", "最强兵王"),
+            ("簪中录【作者：侧侧轻寒 主播：清灵】", "簪中录"),
+            ("卑鄙的圣人：曹操", "卑鄙的圣人：曹操"),
+            ("陈二狗的妖孽人生2丨烽火戏诸侯丨我影随风.馨儿", "陈二狗的妖孽人生2"),
+            ("探龙丨紫襟演播", "探龙"),
+            ("罪全书（十宗罪系列）有声剧300篇+小说7册全收藏版", "罪全书"),
+            ("《择天记》著：猫腻 播：梁小渔 1509集完", "择天记"),
+            ("豆豆长篇三部曲丨背叛、天幕红尘、遥远的救世主", "豆豆长篇三部曲"),
+            ("盘龙丨上译忠臣丨大灰狼", "盘龙"),
+            ("凡人修仙传仙界篇丨忘语丨大灰狼", "凡人修仙传仙界篇"),
+            ("阴间神探", "阴间神探"),
+            ("麻衣神算子丨骑马钓鱼丨紫襟播讲", "麻衣神算子"),
+            ("封神演义丨凯叔", "封神演义"),
+            ("大秦帝国完整版｜孙皓晖原著", "大秦帝国"),
+            ("天命赊刀人丨困的睡不着丨紫襟", "天命赊刀人"),
+            ("雍正皇帝｜周正龙演播｜", "雍正皇帝"),
+            ("盗墓笔记 青雪版 8部全+沙海+藏海花+特别篇 128k+320k高清珍藏版+WMA格式+在线听", "盗墓笔记")
+        ]
+        XCTAssertEqual(cases.count, 58)
+        for (raw, expected) in cases {
+            XCTAssertEqual(ScrapeNaming.cleanBookTitle(raw), expected, "raw=\(raw)")
+        }
+    }
+
+    func testScrapeNamingCandidatesAliasesAndParsedCredits() {
+        XCTAssertTrue(ScrapeNaming.nameCandidates("L龙族@沈念如&云天河播讲（多人剧）699").contains("龙族"))
+        XCTAssertTrue(ScrapeNaming.nameCandidates("大明锦衣卫(锦衣镇山河)丨历史悬疑多人剧").contains("锦衣镇山河"))
+        XCTAssertTrue(ScrapeNaming.nameCandidates("民调局异闻录之勉传《两汉风云》丨小川说书").contains("两汉风云"))
+        XCTAssertEqual(ScrapeNaming.nameCandidates("【精品】斗破苍穹 第2季-有声书").first, "斗破苍穹")
+        XCTAssertEqual(ScrapeNaming.nameCandidates("剑来有声书1-7季").first, "剑来")
+
+        let a = ScrapeNaming.parseName("藏地密码｜何马著｜紫襟演播")
+        XCTAssertEqual(a.author, "何马")
+        XCTAssertEqual(a.narrator, "紫襟")
+        XCTAssertEqual(a.title, "藏地密码")
+
+        let b = ScrapeNaming.parseName("大主宰【作者：天蚕土豆 主播：原野】")
+        XCTAssertEqual(b.author, "天蚕土豆")
+        XCTAssertEqual(b.narrator, "原野")
+    }
+
+    func testTitleMatchKeyHandlesZhiPrefixAndAnagram() {
+        XCTAssertGreaterThan(AudiobookScraper.titleMatchScore(title: "凡人修仙传之仙界篇", query: "凡人修仙传仙界篇"), 0)
+        XCTAssertGreaterThan(AudiobookScraper.titleMatchScore(title: "蕊希电台", query: "希蕊电台"), 0)
+        let hit = AudiobookHit(source: .ximalaya, title: "凡人修仙传之仙界篇", trackCount: 1672)
+        XCTAssertNotNil(AudiobookScraper.selectXimalaya([hit], query: "凡人修仙传仙界篇"))
+    }
+
+    func testNormalizeCookieMultilineAndQuotes() {
+        XCTAssertEqual(Source.normalizeCookie("a=1\nb=2"), "a=1; b=2")
+        XCTAssertEqual(Source.normalizeCookie("\"a=1; b=2\""), "a=1; b=2")
+        XCTAssertEqual(Source.normalizeCookie("a=1; b=2;"), "a=1; b=2")
+        let multiLine = "Co" + "okie: " + "k1=v1" + "\nsecond line"
+        XCTAssertEqual(Source.normalizeCookie(multiLine), "k1=v1")
+    }
 }

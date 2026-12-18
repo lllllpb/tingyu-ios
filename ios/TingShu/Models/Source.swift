@@ -40,16 +40,47 @@ struct Source: Codable, Identifiable, Hashable {
     }
 
     /// 与 `app.js` 的添加来源规范化一致：夸克 Cookie 自动剥 `Cookie:` 前缀与换行。
+    /// 多行粘贴容错：续行是 `k=v` 形状才拼接（`; ` 连接），否则只保留首行；
+    /// 最后去掉首尾成对引号与尾部分号。
     static func normalizeCookie(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(of: "\r", with: "")
-        if let firstLine = text.split(separator: "\n", omittingEmptySubsequences: true).first {
-            text = String(firstLine)
+        let all = raw.replacingOccurrences(of: "\r", with: "")
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        var lines: [String] = []
+        for rawLine in all {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.lowercased().hasPrefix("cookie:") {
+                line = String(line.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard !line.isEmpty else { continue }
+            lines.append(line)
         }
+        guard !lines.isEmpty else { return "" }
+
+        let kvPattern = "^[A-Za-z0-9_.%\\-]+\\s*="
+        var picked: [String] = [lines[0].replacingOccurrences(of: ";+$", with: "", options: .regularExpression)]
+        var multilineOK = true
+        for line in lines.dropFirst() {
+            if line.range(of: kvPattern, options: .regularExpression) != nil {
+                picked.append(line.replacingOccurrences(of: ";+$", with: "", options: .regularExpression))
+            } else {
+                multilineOK = false
+                break
+            }
+        }
+        var text = multilineOK
+            ? picked.joined(separator: "; ")
+            : (lines[0].replacingOccurrences(of: ";+$", with: "", options: .regularExpression))
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.lowercased().hasPrefix("cookie:") {
-            text = String(text.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespaces)
+        for quote in ["\"", "'"] {
+            if text.count >= 2, text.hasPrefix(quote), text.hasSuffix(quote) {
+                text = String(text.dropFirst().dropLast())
+            }
         }
-        return text
+        while text.hasSuffix(";") {
+            text.removeLast()
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// WebDAV 地址：缺 scheme 自动补 `http://`，去掉尾部斜杠。

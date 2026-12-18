@@ -577,12 +577,13 @@ final class AudiobookScraper: @unchecked Sendable {
     }
 
     static func titleMatchScore(title: String, query: String) -> Double {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = matchKey(title)
+        let q = matchKey(query)
         guard !t.isEmpty, !q.isEmpty else { return 0 }
         if t == q { return 100 }
         if t.hasPrefix(q) || q.hasPrefix(t) { return 82 }
         if t.contains(q) { return 74 }
+        if t.count >= 3, Array(t).sorted() == Array(q).sorted() { return 62 }
         if t.count >= 2, q.contains(t) { return 58 }
         return 0
     }
@@ -593,6 +594,11 @@ final class AudiobookScraper: @unchecked Sendable {
             CharacterSet.alphanumerics.contains($0)
         })
         return out
+    }
+
+    /// 匹配键：在 `normalizeKey` 基础上去掉「之」，让 `凡人修仙传之仙界篇` 与 `凡人修仙传仙界篇` 等价。
+    static func matchKey(_ raw: String) -> String {
+        normalizeKey(raw).replacingOccurrences(of: "之", with: "")
     }
 
     // MARK: - 标题 / 文本 / 封面清洗
