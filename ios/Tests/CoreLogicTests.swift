@@ -3151,4 +3151,39 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(individuals.first?.trackCount, 3)
         XCTAssertEqual(individuals.first?.title, "书")
     }
+
+    /// 探活候选：只取非目录、size>0 的音频，按体积升序取前 N（避免大文件 `download file size limit` 误判 Cookie 失效）。
+    func testProbeCandidatesPickSmallestAudioFiles() {
+        let items = [
+            MediaItem(id: "d1", name: "子目录", dir: true, size: 1, ext: ""),
+            MediaItem(id: "f1", name: "大文件.wma", dir: false, size: 9_000_000, ext: "wma"),
+            MediaItem(id: "f2", name: "封面.jpg", dir: false, size: 100, ext: "jpg"),
+            MediaItem(id: "f3", name: "说明.txt", dir: false, size: 10, ext: "txt"),
+            MediaItem(id: "f4", name: "零字节.mp3", dir: false, size: 0, ext: "mp3"),
+            MediaItem(id: "f5", name: "小文件.flv", dir: false, size: 1_000, ext: "flv"),
+            MediaItem(id: "f6", name: "中文件.m4a", dir: false, size: 50_000, ext: "m4a"),
+            MediaItem(id: "f7", name: "无ext字段.mp3", dir: false, size: 20_000, ext: "")
+        ]
+        let picked = QuarkClient.probeCandidates(from: items, limit: 3)
+        XCTAssertEqual(picked.map { $0.id }, ["f5", "f7", "f6"])
+        XCTAssertEqual(QuarkClient.probeCandidates(from: items, limit: 2).map { $0.id }, ["f5", "f7"])
+        XCTAssertTrue(QuarkClient.probeCandidates(from: [], limit: 3).isEmpty)
+        let noAudio = [items[0], items[2], items[3]]
+        XCTAssertTrue(QuarkClient.probeCandidates(from: noAudio).isEmpty)
+    }
+
+    func testFolderMergePathsCommonParent() {
+        let same = FolderMergePaths.commonParent(of: ["音书/有声/书/1-400", "音书/有声/书/401-800"])
+        XCTAssertEqual(same.path, "音书/有声/书")
+        XCTAssertEqual(same.name, "书")
+        let top = FolderMergePaths.commonParent(of: ["音书/有声/第一季", "音书/有声/第二季"])
+        XCTAssertEqual(top.path, "音书/有声")
+        XCTAssertEqual(top.name, "有声")
+        let none = FolderMergePaths.commonParent(of: ["第一季", "第二季"])
+        XCTAssertEqual(none.path, "")
+        XCTAssertEqual(none.name, "")
+        XCTAssertEqual(FolderMergePaths.parentPath(of: "a/b/c"), "a/b")
+        XCTAssertEqual(FolderMergePaths.parentPath(of: "a"), "")
+    }
+
 }

@@ -462,38 +462,76 @@ final class QuarkClient {
         }
     }
 
+    /// 音频扩展名（`ext` 为空时回退文件名后缀），与 `AudioExt.all` 同一口径。
+    private static func probeExt(_ item: MediaItem) -> String {
+        let raw = item.ext.isEmpty ? (item.name as NSString).pathExtension : item.ext
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// 探活候选（纯逻辑，可单测）：目录内非目录、size > 0 的音频文件，按体积升序取前 `limit` 个。
+    /// 实测 `download file size limit` 只卡大文件，所以从最小的试起，避免一次被拒就误判 Cookie 失效。
+    static func probeCandidates(from items: [MediaItem], limit: Int = 3) -> [MediaItem] {
+        let maxCount = max(0, limit)
+        guard maxCount > 0 else { return [] }
+        let audio = items.filter { !$0.dir && $0.size > 0 && AudioExt.isAudio(probeExt($0)) }
+        let sorted = audio.sorted { lhs, rhs in
+            if lhs.size != rhs.size { return lhs.size < rhs.size }
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.id < rhs.id
+        }
+        return Array(sorted.prefix(maxCount))
+    }
+
     func check(cookie: String) async throws -> String {
         let names = Source.cookieKeyNames(cookie)
         let preview = names.prefix(8).joined(separator: ",") + (names.count > 8 ? ",…" : "")
         log?.append("cookie.parse keys=\(names.count) names=\(preview)")
         do {
             let root = try await list(fid: "0", cookie: cookie, page: 1, size: 50)
-            var file = root.items.first(where: { !$0.dir })
-            if file == nil {
+            var files = root.items.filter { !$0.dir }
+            if files.isEmpty {
                 // Api.java:111-135：根目录只有「来自：分享」等目录时，进首个普通目录找测活文件
                 if let dir = root.items.first(where: { $0.dir && !$0.name.contains("来自：分享") }) {
                     let sub = try await list(fid: dir.id, cookie: cookie, page: 1, size: 50)
-                    file = sub.items.first(where: { !$0.dir })
+                    files = sub.items.filter { !$0.dir }
                 }
             }
-            guard let file else {
-                return "已连接夸克网盘（根目录暂无可测试文件）"
-            }
-            // 列表成功即 Cookie 有效；下载探活/412/网络错误只作备注，不阻断保存
-            do {
-                let outcome = try await resolveWithProbe(fid: file.id, cookie: cookie, lenientProbe: true)
-                if let note = outcome.probeNote, !note.isEmpty {
-                    log?.append("quark.check probe_soft_note=\(note) keys=\(names.count)")
-                    return "已连接夸克（\(note)）"
+            // 列表成功即 Cookie 有效；下载探活只作备注，不阻断保存。
+            // 挑最小的音频（最多试 3 个）逐一试：`/file/download` 对大文件会回 `download file size limit`。
+            let candidates = Self.probeCandidates(from: files, limit: 3)
+            log?.append("quark.check probe_candidates count=\(candidates.count) names=\(candidates.map { $0.name }.joined(separator: ","))")
+            guard !candidates.isEmpty else {
+                if files.isEmpty {
+                    return "已连接夸克网盘（根目录暂无可测试文件）"
                 }
-                return "已能正常下载：\(file.name)"
-            } catch let error as QuarkError where error == .invalidCookie {
-                throw error
-            } catch {
-                let reason = (error as? QuarkError ?? .network(error.localizedDescription)).errorDescription ?? error.localizedDescription
-                log?.append("quark.check resolve_soft_fail=\(reason) keys=\(names.count)")
-                return "已连接夸克（直链解析未完成：\(reason)）"
+                return "已连接夸克（Cookie 有效，\(names.count) 个字段；目录内没有可探活的音频文件）"
             }
+            var lastReason: String?
+            for (index, file) in candidates.enumerated() {
+                do {
+                    let outcome = try await resolveWithProbe(fid: file.id, cookie: cookie, lenientProbe: true)
+                    if let note = outcome.probeNote, !note.isEmpty {
+                        log?.append("quark.check probe_soft_note=\(note) file=\(file.name) keys=\(names.count)")
+                        lastReason = note
+                        continue
+                    }
+                    if index > 0 {
+                        log?.append("quark.check probe_ok_on_candidate=\(index + 1) file=\(file.name)")
+                    }
+                    return "已能正常下载：\(file.name)"
+                } catch let error as QuarkError where error == .invalidCookie {
+                    throw error
+                } catch {
+                    let reason = (error as? QuarkError ?? .network(error.localizedDescription)).errorDescription ?? error.localizedDescription
+                    log?.append("quark.check resolve_soft_fail=\(reason) keys=\(names.count) file=\(file.name)")
+                    lastReason = reason
+                    continue
+                }
+            }
+            let reason = lastReason ?? "下载探活未通过"
+            let message = "已连接夸克（Cookie 有效，\(names.count) 个字段；直链探活未通过：\(reason)）"
+            log?.append("quark.check lenient_final=\(message)")
+            return message
         } catch {
             throw QuarkError.http(error.localizedDescription + Source.cookieFieldHint(names))
         }

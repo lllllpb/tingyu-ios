@@ -60,7 +60,7 @@ struct PlayerView: View {
     private func topbar(_ p: ThemePalette) -> some View {
         HStack(spacing: 8) {
             roundButton("chevron.down", p, "收起播放器") {
-                router.exitPlayerToShelf()
+                router.closePlayer()
             }
             Spacer()
             Text("正在播放")
@@ -318,7 +318,7 @@ struct PlayerView: View {
                     dragDownOffset = 0
                 }
                 if shouldClose {
-                    router.exitPlayerToShelf()
+                    router.closePlayer()
                 }
             }
     }

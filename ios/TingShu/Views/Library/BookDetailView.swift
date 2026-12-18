@@ -528,12 +528,19 @@ struct BookDetailView: View {
                 if let volumes = book.volumeDirs, !volumes.isEmpty {
                     ForEach(Array(volumes.enumerated()), id: \.offset) { entry in
                         Divider().overlay(p.line).padding(.leading, 40)
-                        fileRow(
-                            icon: "folder",
-                            title: entry.element.name,
-                            detail: "\(entry.element.dirPath) · \(entry.element.trackCount) 集",
-                            p: p
-                        )
+                        Button {
+                            openBrowseVolume(book, volume: entry.element)
+                        } label: {
+                            fileRow(
+                                icon: "folder",
+                                title: entry.element.name,
+                                detail: "\(entry.element.dirPath) · \(entry.element.trackCount) 集",
+                                p: p,
+                                showsChevron: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("在网盘浏览页打开 \(entry.element.name)")
                     }
                 }
             }
@@ -554,7 +561,7 @@ struct BookDetailView: View {
         }
     }
 
-    private func fileRow(icon: String, title: String, detail: String, p: ThemePalette) -> some View {
+    private func fileRow(icon: String, title: String, detail: String, p: ThemePalette, showsChevron: Bool = false) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
@@ -571,9 +578,26 @@ struct BookDetailView: View {
                     .lineLimit(2)
             }
             Spacer(minLength: 0)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.text3)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+        .contentShape(Rectangle())
+    }
+
+    /// 文件页卷目录行 → 打开网盘浏览到该卷目录（含 0 集的空卷，便于确认目录内容 / 手动处理）。
+    private func openBrowseVolume(_ book: Book, volume: BookVolume) {
+        let dirId = volume.dirId == book.sourceId ? "" : volume.dirId
+        router.openBrowse(BrowseSeed(
+            srcId: book.sourceId,
+            dirId: dirId,
+            dirPath: volume.dirPath,
+            folder: volume.name
+        ))
     }
 
     // MARK: - 章节加载（缓存秒开 + SWR）
@@ -616,9 +640,11 @@ struct BookDetailView: View {
             chapters = items
             chapterError = nil
             env.chapterCache.save(bookId: book.id, items: items)
+            env.log.append("book.audio id=\(book.id) volumes=\(book.volumeDirs?.count ?? 0) items=\(items.count)")
             refreshResumePosition()
         } catch {
             guard !Task.isCancelled else { return }
+            env.log.append("book.audio failed id=\(book.id) volumes=\(book.volumeDirs?.count ?? 0) error=\(error.localizedDescription)")
             if chapters.isEmpty {
                 chapterError = error.localizedDescription
             }

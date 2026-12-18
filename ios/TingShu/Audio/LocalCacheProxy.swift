@@ -155,15 +155,21 @@ final class LocalCacheProxy {
         let token = Self.makeToken(url: url, title: title, sub: sub)
         let entry = ProxyEntry(token: token, url: url, headers: headers, title: title, sub: sub, ref: ref, ext: ext)
         lock.lock()
+        // 同锁内确认端口非 0：background 端口回收后返回 `127.0.0.1:0` 会让 VLC/AVPlayer 永久失败
+        let currentPort = port
+        guard currentPort != 0 else {
+            lock.unlock()
+            log?.append("proxy.register failed reason=port_zero host=\(DiagnosticFormat.host(url)) ext=\(ext)")
+            throw ProxyError.startFailed
+        }
         entries[token] = entry
         order.append(token)
         while order.count > maxEntries {
             let oldest = order.removeFirst()
             entries.removeValue(forKey: oldest)
         }
-        let currentPort = port
         lock.unlock()
-        log?.append("proxy.register host=\(DiagnosticFormat.host(url)) ext=\(ext)")
+        log?.append("proxy.register host=\(DiagnosticFormat.host(url)) ext=\(ext) port=\(currentPort) token=\(token.prefix(6))")
         // 带扩展名：AVURLAsset 对无扩展名 URL 的 m4b/flac/aac 容易拒播
         let extSuffix = ext.isEmpty ? "" : ".\(ext.lowercased())"
         return ProxyRegistration(url: "http://127.0.0.1:\(currentPort)/s/\(token)\(extSuffix)", token: token)
@@ -265,11 +271,16 @@ final class LocalCacheProxy {
                 if let request = Self.parseRequest(head) {
                     try await handle(request: request, connection: connection)
                 } else {
+                    let firstLine = head.components(separatedBy: "\r\n").first ?? ""
+                    log?.append("proxy.reject reason=bad_request line=\(firstLine.prefix(120))")
                     try? await respondText(connection, status: "400 Bad Request", body: "bad request")
                 }
+            } else {
+                log?.append("proxy.reject reason=empty_request")
             }
         } catch {
             // 阶段 A：异常断连直接 cancel，不再对已断连接等 FIN 回调
+            log?.append("proxy.reject reason=connection_error \(error.localizedDescription)")
             connection.cancel()
             return
         }
@@ -401,6 +412,7 @@ final class LocalCacheProxy {
 
     private func handle(request: ParsedRequest, connection: NWConnection) async throws {
         guard request.path.hasPrefix("/s/") else {
+            log?.append("proxy.reject reason=bad_path \(request.method) path=\(request.path.prefix(100))")
             try await respondText(connection, status: "404 Not Found", body: "代理条目不存在")
             return
         }
@@ -409,6 +421,7 @@ final class LocalCacheProxy {
         // /s/<token>.<ext> → 取 "." 之前的 token（token 为十六进制，不含 "."）
         let token = pathOnly.split(separator: ".").first.map(String.init) ?? ""
         guard !token.isEmpty, let entry = entry(forToken: token) else {
+            log?.append("proxy.reject reason=entry_not_found token=\(token.prefix(6)) path=\(pathOnly.prefix(100))")
             try await respondText(connection, status: "404 Not Found", body: "代理条目不存在")
             return
         }
@@ -448,6 +461,7 @@ final class LocalCacheProxy {
         let statusLine: String
         switch resolution {
         case .unsatisfiable:
+            log?.append("proxy.reject reason=range_unsatisfiable total=\(total) range=\(Self.passthroughRange(request) ?? "-")")
             let header = Self.headerText(status: "416 Range Not Satisfiable", headers: [
                 ("Content-Range", "bytes */\(total)"),
                 ("Content-Length", "0")

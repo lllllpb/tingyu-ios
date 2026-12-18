@@ -703,7 +703,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
     // MARK: - 播放控制
 
     func togglePlayPause() {
-        if backend == nil {
+        // 后端已失败（VLC error / AVPlayerItem failed）时原地 resume 不起作用，直接重走当前集起播
+        if backend == nil || backend?.hasFailed == true {
             playIndex(queueIndex)
             return
         }

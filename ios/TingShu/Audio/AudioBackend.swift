@@ -64,13 +64,20 @@ final class UnsupportedFormatBackend: AudioBackend {
 }
 
 enum AudioBackendFactory {
+    #if canImport(MobileVLCKit)
+    /// 阶段 E 修复：扩展格式全应用共享 1 个 VLC 后端实例。
+    /// libvlc 的 stop 是异步的，换集/重试时每次新建 `VLCMediaPlayer` 会在上一实例未停完时立刻 error
+    ///（真机：首集能播，之后全部 opening→buffering→error 且无代理请求）。
+    private static let sharedVLC = VLCPlayerBackend()
+    #endif
+
     /// 阶段 E：原生格式 → AVPlayer；扩展格式 → 按需 VLCKit 兜底（未链接 VLCKit 时退回明确报错占位）。
     static func make(ext: String) -> AudioBackend {
         if AudioExt.isNativelyPlayable(ext) {
             return AVPlayerBackend()
         }
         #if canImport(MobileVLCKit)
-        return VLCPlayerBackend()
+        return sharedVLC
         #else
         return UnsupportedFormatBackend(ext: ext)
         #endif

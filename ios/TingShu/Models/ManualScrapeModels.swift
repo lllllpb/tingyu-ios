@@ -10,6 +10,36 @@ struct FolderMergeSelection: Equatable, Hashable, Identifiable, Sendable {
     var id: String { dirId }
 }
 
+/// 目录树多选合并时的路径计算（共同父目录 → 默认书名来源；纯逻辑，可 Linux 单测）。
+enum FolderMergePaths {
+    static func parentPath(of path: String) -> String {
+        let parts = path.split(separator: "/").map(String.init)
+        return parts.dropLast().joined(separator: "/")
+    }
+
+    static func commonPathPrefix(_ paths: [String]) -> String {
+        guard let first = paths.first else { return "" }
+        var common = first.split(separator: "/").map(String.init)
+        for path in paths.dropFirst() {
+            let parts = path.split(separator: "/").map(String.init)
+            var i = 0
+            while i < common.count, i < parts.count, common[i] == parts[i] { i += 1 }
+            common = Array(common.prefix(i))
+        }
+        return common.joined(separator: "/")
+    }
+
+    static func lastPathComponent(_ path: String) -> String {
+        path.split(separator: "/").last.map(String.init) ?? ""
+    }
+
+    /// 多选目录路径 → 共同父目录 `(path, name)`。
+    static func commonParent(of dirPaths: [String]) -> (path: String, name: String) {
+        let common = commonPathPrefix(dirPaths.map { parentPath(of: $0) })
+        return (common, lastPathComponent(common))
+    }
+}
+
 /// 手动合并成书记录：用于撤销拆分并恢复合并前的独立书。
 struct ManualBookMerge: Codable, Hashable, Identifiable, Sendable {
     var id: String

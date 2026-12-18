@@ -119,6 +119,29 @@ final class LibraryAppStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testClosePlayerPopsOnlyPlayerKeepingPreviousPage() {
+        let router = AppRouter()
+        router.selectedTab = 1
+        router.openBookDetail("s1|d1")
+        router.openPlayer()
+        XCTAssertEqual(router.path, [.bookDetail(bookId: "s1|d1"), .player])
+        router.closePlayer()
+        XCTAssertEqual(router.path, [.bookDetail(bookId: "s1|d1")])
+        XCTAssertEqual(router.selectedTab, 1)
+
+        let seed = BrowseSeed(srcId: "s1", dirId: "d1", dirPath: "音书/书1", folder: "书1")
+        router.openBrowse(seed)
+        router.openPlayer()
+        XCTAssertEqual(router.path.last, .player)
+        router.closePlayer()
+        XCTAssertEqual(router.path.last, .browse(seed))
+        XCTAssertEqual(router.selectedTab, 1)
+        // 再次 close 不越界
+        router.closePlayer()
+        XCTAssertEqual(router.path.last, .browse(seed))
+    }
+
+    @MainActor
     func testOpenBookDetailPushesAndReusesTop() {
         let router = AppRouter()
         router.openBookDetail("s1|d1")
