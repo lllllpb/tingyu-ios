@@ -589,19 +589,24 @@ final class AudioCacheSession: NSObject, URLSessionDataDelegate {
             magicChecked = true
             payload = headBuffer
             headBuffer.removeAll(keepingCapacity: false)
-            if container == nil {
+            if let container {
+                log?.append("cache.magic ok container=\(container.rawValue)")
+            } else if AudioMagic.looksLikeTextError(payload) {
                 invalidPayload = true
                 let bytes = payload.count
                 stateLock.unlock()
                 log?.append("cache.magic reject bytes=\(bytes)")
                 failInvalidPayload("上游返回非音频内容")
                 return
+            } else {
+                // 魔数未命中但不是文本错误体：放行冷门音频二进制，避免被误杀（真正非音频由文本错误体识别）
+                log?.append("cache.magic unknown_binary bytes=\(payload.count)")
             }
             if totalSize < 0 && pendingTotalSize > 0 {
                 totalSize = pendingTotalSize
                 cache.storeSize(totalSize, key: key)
             }
-            log?.append("cache.magic ok container=\(container?.rawValue ?? "unknown") total=\(totalSize)")
+            log?.append("cache.magic total=\(totalSize)")
         } else {
             payload = data
         }

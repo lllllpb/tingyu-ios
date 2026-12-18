@@ -37,6 +37,8 @@ struct BookDetailView: View {
     @State private var rescrapeQuery = ""
     @State private var resumePosition: BookResumePosition?
     @State private var customCoverBook: Book?
+    /// 刚打开定位 / 点击「定位上次」时短暂强调脉冲的行（约 1.8s 后淡回常驻高亮）
+    @State private var highlightedChapterKey: String?
 
     /// 不直接观察播放器：避免 0.5s `state.pos` 刷新重算整页；播放状态交给轻量行视图 / 主按钮子视图观察。
     private var player: AudioPlayerController { env.player }
@@ -48,9 +50,6 @@ struct BookDetailView: View {
             if let book = store.book(id: bookId) {
                 ScrollViewReader { proxy in
                     content(book, p, proxy: proxy)
-                        .refreshable {
-                            await reloadChapters(forceRefresh: true)
-                        }
                         .task(id: bookId) {
                             await reloadChapters(forceRefresh: false)
                             await MainActor.run {
@@ -94,16 +93,30 @@ struct BookDetailView: View {
     }
 
     private func content(_ book: Book, _ p: ThemePalette, proxy: ScrollViewProxy) -> some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
-                topBar(book, p)
-                coverSection(book, p)
-                tabSwitcher(p)
-                tabContent(book, p, proxy: proxy)
+        VStack(spacing: 0) {
+            // 顶部返回 / 重刮 / 更多固定在 ScrollView 之外，滚动任意深度都不随内容翻走
+            topBar(book, p)
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                .background(p.bg)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(p.line.opacity(0.7)).frame(height: 1)
+                }
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    coverSection(book, p)
+                    tabSwitcher(p)
+                    tabContent(book, p, proxy: proxy)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 140)
+                .onAppear { refreshResumePosition() }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 6)
-            .padding(.bottom, 140)
+            .refreshable {
+                await reloadChapters(forceRefresh: true)
+            }
         }
     }
 
@@ -527,6 +540,8 @@ struct BookDetailView: View {
                             item: item,
                             subtitle: chapterSub(item, book: book),
                             isLastPlayed: isLastPlayed(item),
+                            isResume: isResumeRow(item),
+                            isPulsing: highlightedChapterKey == rowKey(item),
                             palette: p
                         ) {
                             playChapter(item, book: book)
@@ -575,6 +590,16 @@ struct BookDetailView: View {
 
     private func isLastPlayed(_ item: MediaItem) -> Bool {
         guard let pos = resumePosition, !pos.isCurrentlyPlaying else { return false }
+        return pos.item.id == item.id && pos.item.name == item.name
+    }
+
+    private func rowKey(_ item: MediaItem) -> String {
+        "\(item.id)|\(item.name)"
+    }
+
+    /// 上次听到 / 正在播放：常驻浅强调底色 + 左侧强调条（包含 isCurrentlyPlaying 的情况）。
+    private func isResumeRow(_ item: MediaItem) -> Bool {
+        guard let pos = resumePosition else { return false }
         return pos.item.id == item.id && pos.item.name == item.name
     }
 
@@ -728,8 +753,11 @@ struct BookDetailView: View {
         )
     }
 
-    /// 自动滚动到上次播放 / 正在播放的一集（倒序、折叠时同样准确）。
+    /// 自动滚动到上次播放 / 正在播放的一集（倒序、折叠时同样准确）：
+    /// 大列表 LazyVStack 单次滚动容易落不准——先无动画跳到目标，约 120ms 后再带短动画校准居中；
+    /// 同时给命中行触发约 1.8s 的强调脉冲高亮，随后淡回常驻高亮。
     private func focusResume(_ proxy: ScrollViewProxy, animated: Bool) {
+        refreshResumePosition()
         guard tab == .chapters, let pos = resumePosition, !chapters.isEmpty else { return }
         let total = chapters.count
         guard pos.index >= 0, pos.index < total else { return }
@@ -738,15 +766,23 @@ struct BookDetailView: View {
             collapsed = false
         }
         let id = scrollId(display: display)
-        let delay: UInt64 = animated ? 60_000_000 : 160_000_000
+        let pulseKey = rowKey(pos.item)
+        highlightedChapterKey = pulseKey
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: delay)
+            // 折叠展开需要一帧布局；第一跳无动画直接定位
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            proxy.scrollTo(id, anchor: .center)
             if animated {
-                withAnimation(.easeInOut(duration: 0.28)) {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                withAnimation(.easeInOut(duration: 0.25)) {
                     proxy.scrollTo(id, anchor: .center)
                 }
-            } else {
-                proxy.scrollTo(id, anchor: .center)
+            }
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if highlightedChapterKey == pulseKey {
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    highlightedChapterKey = nil
+                }
             }
         }
     }
@@ -950,6 +986,8 @@ private struct ChapterRowView: View {
     let item: MediaItem
     let subtitle: String
     let isLastPlayed: Bool
+    let isResume: Bool
+    let isPulsing: Bool
     let palette: ThemePalette
     let onTap: () -> Void
 
@@ -961,11 +999,11 @@ private struct ChapterRowView: View {
             HStack(spacing: 12) {
                 Text("\(number)")
                     .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .foregroundStyle(playing ? palette.accent : palette.text3)
+                    .foregroundStyle(playing || isResume ? palette.accent : palette.text3)
                     .frame(width: 24, alignment: .trailing)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
-                        .font(.system(size: 14.5, weight: playing ? .semibold : .medium))
+                        .font(.system(size: 14.5, weight: playing || isResume ? .semibold : .medium))
                         .foregroundStyle(playing ? palette.accent : palette.text)
                         .lineLimit(1)
                     HStack(spacing: 6) {
@@ -986,13 +1024,38 @@ private struct ChapterRowView: View {
                 Spacer(minLength: 0)
                 Image(systemName: isLastPlayed ? "bookmark.fill" : "headphones")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(playing || isLastPlayed ? palette.accent : palette.text3.opacity(0.55))
+                    .foregroundStyle(playing || isLastPlayed || isResume ? palette.accent : palette.text3.opacity(0.55))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous)
+                    .fill(rowFill)
+            )
+            .overlay(alignment: .leading) {
+                if isResume {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(palette.accent)
+                        .frame(width: 3)
+                        .padding(.vertical, 8)
+                }
+            }
+            .overlay {
+                if isPulsing {
+                    RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous)
+                        .strokeBorder(palette.accent.opacity(0.65), lineWidth: 1.5)
+                }
+            }
+            .animation(.easeInOut(duration: 0.35), value: isPulsing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var rowFill: Color {
+        if isPulsing { return palette.accent.opacity(0.18) }
+        if isResume { return palette.accentTint.opacity(0.55) }
+        return Color.clear
     }
 
     private var isPlaying: Bool {

@@ -6,6 +6,7 @@ enum AudioMagic {
     enum Container: String, Equatable {
         case mp3, aac, mp4, flac, ogg, wav, aiff, ape, mkv
         case flv, asf, amr, caf, rm, avi
+        case wv, mpc, tta, dsf, dff, ac3, ra, mid, mpg
     }
 
     /// 阶段 C：扫描前 64 字节（跳过前导 0x00 填充再匹配容器/MPEG 帧同步）；不足 4 字节或无法识别返回 nil。
@@ -24,9 +25,22 @@ enum AudioMagic {
                 if bytes[start] == 0x46, bytes[start + 1] == 0x4F, bytes[start + 2] == 0x52, bytes[start + 3] == 0x4D { return .aiff } // "FORM"
                 if bytes[start] == 0x1A, bytes[start + 1] == 0x45, bytes[start + 2] == 0xDF, bytes[start + 3] == 0xA3 { return .mkv } // EBML 0x1A45DFA3
                 if bytes[start] == 0x4D, bytes[start + 1] == 0x41, bytes[start + 2] == 0x43, bytes[start + 3] == 0x20 { return .ape } // "MAC "
-                if bytes[start] == 0x46, bytes[start + 1] == 0x4C, bytes[start + 2] == 0x56, bytes[start + 3] == 0x01 { return .flv } // "FLV\u{01}"
+                // FLV 版本放宽 1...5（此前写死 0x01 会误杀版本 2/4/5 的 flv/f4a/f4v）
+                if bytes[start] == 0x46, bytes[start + 1] == 0x4C, bytes[start + 2] == 0x56,
+                   bytes[start + 3] >= 1, bytes[start + 3] <= 5 { return .flv }
                 if bytes[start] == 0x63, bytes[start + 1] == 0x61, bytes[start + 2] == 0x66, bytes[start + 3] == 0x66 { return .caf } // "caff"
                 if bytes[start] == 0x2E, bytes[start + 1] == 0x52, bytes[start + 2] == 0x4D, bytes[start + 3] == 0x46 { return .rm } // ".RMF"
+                if bytes[start] == 0x77, bytes[start + 1] == 0x76, bytes[start + 2] == 0x70, bytes[start + 3] == 0x6B { return .wv } // "wvpk" WavPack
+                if bytes[start] == 0x4D, bytes[start + 1] == 0x50, bytes[start + 2] == 0x2B { return .mpc } // "MP+" Musepack
+                if bytes[start] == 0x4D, bytes[start + 1] == 0x50, bytes[start + 2] == 0x43, bytes[start + 3] == 0x4B { return .mpc } // "MPCK"
+                if bytes[start] == 0x54, bytes[start + 1] == 0x54, bytes[start + 2] == 0x41, bytes[start + 3] == 0x31 { return .tta } // "TTA1"
+                if bytes[start] == 0x44, bytes[start + 1] == 0x53, bytes[start + 2] == 0x44, bytes[start + 3] == 0x20 { return .dsf } // "DSD "
+                if bytes[start] == 0x46, bytes[start + 1] == 0x52, bytes[start + 2] == 0x4D, bytes[start + 3] == 0x38 { return .dff } // "FRM8"
+                if bytes[start] == 0x2E, bytes[start + 1] == 0x72, bytes[start + 2] == 0x61, bytes[start + 3] == 0xFD { return .ra } // ".ra\u{FD}"
+                if bytes[start] == 0x4D, bytes[start + 1] == 0x54, bytes[start + 2] == 0x68, bytes[start + 3] == 0x64 { return .mid } // "MThd"
+                if bytes[start] == 0x0B, bytes[start + 1] == 0x77 { return .ac3 } // AC-3 syncword
+                if bytes[start] == 0x00, bytes[start + 1] == 0x00, bytes[start + 2] == 0x01,
+                   bytes[start + 3] == 0xBA || bytes[start + 3] == 0xB3 { return .mpg } // MPEG-PS pack / video
             }
             if start + 5 <= bytes.count,
                bytes[start] == 0x23, bytes[start + 1] == 0x21, bytes[start + 2] == 0x41, bytes[start + 3] == 0x4D, bytes[start + 4] == 0x52 { return .amr } // "#!AMR"
@@ -65,6 +79,19 @@ enum AudioMagic {
         sniff(data) != nil
     }
 
+    /// 明显是文本错误体（JSON / HTML / 裸 HTTP 错误文本）的载荷；
+    /// 魔数未命中但又不是文本错误体的二进制交给调用方放行，避免误杀未覆盖的冷门音频格式。
+    static func looksLikeTextError(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(64))
+        guard let first = bytes.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }) else { return false }
+        if first == 0x7B || first == 0x5B || first == 0x3C { return true } // { [ <
+        if bytes.count >= 5 {
+            let head = String(bytes: bytes.prefix(5), encoding: .ascii)?.uppercased() ?? ""
+            if head.hasPrefix("HTTP/") { return true }
+        }
+        return false
+    }
+
     /// 冷启动自检磁盘缓存文件头。
     static func fileLooksLikeAudio(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
@@ -77,14 +104,9 @@ enum AudioMagic {
 /// 响应头 / 重定向的纯策略（可单测）。
 enum AudioResponsePolicy {
 
-    /// 允许的 video/* 容器 MIME（音频/视频容器，不代表一定可播）。
-    private static let acceptableVideoContentTypes: Set<String> = [
-        "video/mp4", "video/quicktime", "video/x-flv", "video/flv",
-        "video/x-ms-asf", "video/x-matroska", "video/webm", "video/3gpp", "video/3gpp2",
-        "video/x-m4v", "video/x-msvideo", "video/avi", "video/mpeg", "video/mp2t"
-    ]
-
     /// 拒收明显不属于音频的 Content-Type（text/*、json、xml 等）；空值放行，交给魔数判定。
+    /// 阶段 E：所有 video/* 容器 MIME 一律放行（video/x-f4v、video/x-ms-wmv、video/ogg 等冷门标记
+    /// 曾被白名单误拒成 502）；真正的非音频由魔数 + 文本错误体识别兜底。
     static func isAcceptableContentType(_ raw: String?) -> Bool {
         guard let raw else { return true }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,8 +116,8 @@ enum AudioResponsePolicy {
             .lowercased()
         if type.hasPrefix("text/") { return false }
         if type.hasPrefix("image/") || type.hasPrefix("font/") { return false }
-        // 阶段 C：阿里 OSS/夸克常把 .m4a/.m4b 标为 video/mp4（或 video/quicktime）；常见音视频容器一并放行
-        if type.hasPrefix("video/") { return acceptableVideoContentTypes.contains(type) }
+        // 阶段 C：阿里 OSS/夸克常把 .m4a/.m4b 标为 video/mp4（或 video/quicktime）
+        if type.hasPrefix("video/") { return true }
         if type.contains("json") || type.contains("xml") || type.contains("javascript") || type.contains("html") {
             return false
         }

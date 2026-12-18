@@ -1959,10 +1959,10 @@ final class CoreLogicTests: XCTestCase {
     }
 
     func testAudioResponsePolicyAndProxyWireNewFormats() {
-        for type in ["video/x-flv", "video/x-ms-asf", "video/x-matroska", "video/webm", "video/3gpp", "video/x-m4v", "video/avi", "audio/x-ms-wma", "audio/x-flac"] {
+        for type in ["video/x-flv", "video/x-ms-asf", "video/x-matroska", "video/webm", "video/3gpp", "video/x-m4v", "video/avi", "video/x-unknown", "audio/x-ms-wma", "audio/x-flac"] {
             XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType(type), "应放行: \(type)")
         }
-        for type in ["text/plain", "image/jpeg", "application/json", "application/xml", "video/x-unknown"] {
+        for type in ["text/plain", "image/jpeg", "application/json", "application/xml"] {
             XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType(type), "应拒收: \(type)")
         }
         XCTAssertEqual(ProxyWire.contentType(for: "FLV"), "video/x-flv")
@@ -2284,5 +2284,46 @@ final class CoreLogicTests: XCTestCase {
         ]
         let merged = Planner.merge(pageSize: 200, first: first, pages: pages, totalPages: 3)
         XCTAssertEqual(merged.map { $0.id }, ["p1", "p2", "p3"])
+    }
+
+    // MARK: - 阶段 E 修复：扩展格式 MIME / 魔数 / 文本错误体识别
+
+    func testPhaseEAudioMagicCoversRareFormatsAndRelaxedFLV() {
+        XCTAssertEqual(AudioMagic.sniff(Data("FLV".utf8) + Data([0x05]) + Data(repeating: 0, count: 8)), .flv)
+        XCTAssertEqual(AudioMagic.sniff(Data("wvpk".utf8) + Data(repeating: 0, count: 8)), .wv)
+        XCTAssertEqual(AudioMagic.sniff(Data("MP+".utf8) + Data(repeating: 0, count: 9)), .mpc)
+        XCTAssertEqual(AudioMagic.sniff(Data("MPCK".utf8) + Data(repeating: 0, count: 8)), .mpc)
+        XCTAssertEqual(AudioMagic.sniff(Data("TTA1".utf8) + Data(repeating: 0, count: 8)), .tta)
+        XCTAssertEqual(AudioMagic.sniff(Data("DSD ".utf8) + Data(repeating: 0, count: 8)), .dsf)
+        XCTAssertEqual(AudioMagic.sniff(Data("FRM8".utf8) + Data(repeating: 0, count: 8)), .dff)
+        XCTAssertEqual(AudioMagic.sniff(Data([0x0B, 0x77]) + Data(repeating: 0, count: 10)), .ac3)
+        XCTAssertEqual(AudioMagic.sniff(Data([0x2E, 0x72, 0x61, 0xFD]) + Data(repeating: 0, count: 8)), .ra)
+        XCTAssertEqual(AudioMagic.sniff(Data("MThd".utf8) + Data(repeating: 0, count: 8)), .mid)
+        XCTAssertEqual(AudioMagic.sniff(Data([0x00, 0x00, 0x01, 0xBA]) + Data(repeating: 0, count: 8)), .mpg)
+        XCTAssertEqual(AudioMagic.sniff(Data([0x00, 0x00, 0x01, 0xB3]) + Data(repeating: 0, count: 8)), .mpg)
+        // FLV 版本 0/6 仍不认
+        XCTAssertNil(AudioMagic.sniff(Data("FLV".utf8) + Data([0x00]) + Data(repeating: 0, count: 8)))
+        XCTAssertNil(AudioMagic.sniff(Data("FLV".utf8) + Data([0x06]) + Data(repeating: 0, count: 8)))
+    }
+
+    func testPhaseELooksLikeTextErrorAndUnknownBinary() {
+        XCTAssertTrue(AudioMagic.looksLikeTextError(Data("{\"code\":401}".utf8)))
+        XCTAssertTrue(AudioMagic.looksLikeTextError(Data("  \n<!DOCTYPE html>".utf8)))
+        XCTAssertTrue(AudioMagic.looksLikeTextError(Data("[{\"err\":1}]".utf8)))
+        XCTAssertTrue(AudioMagic.looksLikeTextError(Data("HTTP/1.1 502 Bad Gateway".utf8)))
+        // 二进制 / 冷门音频头 / 全零不是文本错误体
+        XCTAssertFalse(AudioMagic.looksLikeTextError(Data([0x12, 0x34, 0x56, 0x78, 0x9A])))
+        XCTAssertFalse(AudioMagic.looksLikeTextError(Data("ID3".utf8) + Data([0x04, 0x00])))
+        XCTAssertFalse(AudioMagic.looksLikeTextError(Data(repeating: 0, count: 16)))
+    }
+
+    func testPhaseEAudioResponsePolicyAcceptsAllVideoContainers() {
+        for type in ["video/x-f4v", "video/x-ms-wmv", "video/ogg", "video/x-flv", "video/webm", "video/mp2t"] {
+            XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType(type), type)
+        }
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("text/html; charset=utf-8"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("application/json"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("image/png"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("font/woff2"))
     }
 }

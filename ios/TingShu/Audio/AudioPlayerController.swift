@@ -33,6 +33,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private var currentItem: MediaItem?
     private var currentResolved: ResolvedMedia?
     private var currentLocalURL: URL?
+    /// 阶段 E：当前播放是否来自 FLV 解包后的 AVPlayer；失败时直接回落 VLC（原始代理/本地文件），不进重试阶梯
+    private var remuxFallbackURL: URL?
+    private var remuxFallbackKey: String?
 
     private var retryState = RetryState()
     private var retryTask: Task<Void, Never>?
@@ -214,6 +217,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         queueIndex = index
         let item = queue[index]
         currentItem = item
+        remuxFallbackURL = nil
+        remuxFallbackKey = nil
 
         retryTask?.cancel()
         retryTask = nil
@@ -287,7 +292,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 if AudioExt.isFLVRemuxable(ext) {
                     if let remuxed = await remuxLocalFLV(localURL: localURL, key: key, generation: generation) {
                         currentLocalURL = remuxed
-                        loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend())
+                        loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend(), remuxFallbackURL: localURL, remuxFallbackKey: key)
                         return
                     }
                     guard generation == playGeneration else { return }
@@ -316,7 +321,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 if let remuxed = await remuxRemoteFLV(item: item, resolved: resolved, ref: ref, key: key, generation: generation) {
                     guard generation == playGeneration else { return }
                     currentLocalURL = remuxed
-                    loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend())
+                    loadBackend(item: item, url: remuxed, startPos: startPos, generation: generation, backend: AVPlayerBackend(), remuxFallbackURL: proxyURL, remuxFallbackKey: key)
                     return
                 }
                 guard generation == playGeneration else { return }
@@ -335,12 +340,18 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     // MARK: - FLV 解包（阶段 E）
 
-    private static let remuxWaitTimeout: TimeInterval = 45
+    /// 阶段 E 提速：当前集 FLV 解包只快速等 4 秒，超时立即回落 VLC 边下边播（不再傻等整集 45s 转圈）
+    private static let remuxFastWaitTimeout: TimeInterval = 4
+    /// 预取下一集不着急，允许后台下完并预解包，连播切集 0ms
+    private static let remuxPreloadTimeout: TimeInterval = 45
 
     /// 本地 FLV 直接解包成 `.remux.aac|mp3`（写缓存目录，供原生 AVPlayer 播放）。
     private func remuxLocalFLV(localURL: URL, key: String, generation: Int) async -> URL? {
+        let outputDir = cache.audioDir
         do {
-            let result = try FLVAudioRemuxer.remuxFile(input: localURL, outputDir: cache.audioDir, baseName: key)
+            let result = try await Task.detached(priority: .userInitiated) {
+                try FLVAudioRemuxer.remuxFile(input: localURL, outputDir: outputDir, baseName: key)
+            }.value
             guard generation == playGeneration else { return nil }
             log.append("flv.remux ok key=\(key.prefix(8)) ext=\(result.ext) → AVPlayer")
             return result.url
@@ -359,8 +370,11 @@ final class AudioPlayerController: NSObject, ObservableObject {
         if let existing = existingRemuxFile(key: key) {
             return existing
         }
+        let outputDir = cache.audioDir
         do {
-            let result = try FLVAudioRemuxer.remuxFile(input: input, outputDir: cache.audioDir, baseName: key)
+            let result = try await Task.detached(priority: .userInitiated) {
+                try FLVAudioRemuxer.remuxFile(input: input, outputDir: outputDir, baseName: key)
+            }.value
             guard generation == playGeneration else { return nil }
             log.append("flv.remux ok key=\(key.prefix(8)) ext=\(result.ext) → AVPlayer")
             return result.url
@@ -399,7 +413,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             headers: resolved.headers,
             ext: item.ext,
             ref: ref,
-            timeout: Self.remuxWaitTimeout
+            timeout: Self.remuxFastWaitTimeout
         )
         guard generation == playGeneration else { return nil }
         guard done else {
@@ -495,10 +509,12 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
     }
 
-    private func loadBackend(item: MediaItem, url: URL, startPos: Double, generation: Int, backend backendOverride: AudioBackend? = nil) {
+    private func loadBackend(item: MediaItem, url: URL, startPos: Double, generation: Int, backend backendOverride: AudioBackend? = nil, remuxFallbackURL: URL? = nil, remuxFallbackKey: String? = nil) {
         let token = UUID()
         backendToken = token
         backend?.stop()
+        self.remuxFallbackURL = remuxFallbackURL
+        self.remuxFallbackKey = remuxFallbackKey
 
         let b = backendOverride ?? AudioBackendFactory.make(ext: item.ext)
         b.onReady = { [weak self] in
@@ -585,7 +601,25 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private func handleError(_ message: String, token: UUID, generation: Int) {
         guard token == backendToken else { return }
+        // 阶段 E：FLV 解包后交给 AVPlayer 的路径若失败（如解包内容与声明不符），清掉坏 remux 文件并
+        // 直接回落 VLC 播原始代理/本地文件，不走重试阶梯反复重试同一份 remux。
+        if let fallbackURL = remuxFallbackURL, let key = remuxFallbackKey, let item = currentItem {
+            remuxFallbackURL = nil
+            remuxFallbackKey = nil
+            log.append("flv.remux 播放失败(\(message)) → 回落 VLC")
+            removeRemuxFiles(key: key)
+            state.err = ""
+            isBuffering = true
+            loadBackend(item: item, url: fallbackURL, startPos: state.pos, generation: generation)
+            return
+        }
         handleFailure(message, generation: generation)
+    }
+
+    private func removeRemuxFiles(key: String) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: cache.remuxFile(key: key, ext: "aac"))
+        try? fm.removeItem(at: cache.remuxFile(key: key, ext: "mp3"))
     }
 
     /// 阶段 A：统一失败入口，不依赖 backendToken（解析失败时可能还没有后端句柄）；
@@ -732,6 +766,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         guard let item = currentItem else { return }
         let key = AudioCacheManager.cacheKey(title: item.name, sub: folderName)
         cache.removeAudioCache(key: key)
+        remuxFallbackURL = nil
+        remuxFallbackKey = nil
         proxy.resetSession(title: item.name, sub: folderName)
         log.append("清理坏缓存与会话 key=\(key.prefix(8))")
     }
@@ -749,6 +785,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         let generation = playGeneration
         backend?.stop()
         backend = nil
+        remuxFallbackURL = nil
+        remuxFallbackKey = nil
         isBuffering = true
         Task { [weak self] in
             await self?.resolveAndPlay(item: item, source: source, startPos: pos, generation: generation)
@@ -809,6 +847,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         lastErrorAt = .distantPast
         backend?.stop()
         backend = nil
+        remuxFallbackURL = nil
+        remuxFallbackKey = nil
         endLocalAccess()
         state.playing = false
         state.ready = false
@@ -885,7 +925,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                     headers: resolved.headers,
                     ext: nextItem.ext,
                     ref: ref,
-                    timeout: Self.remuxWaitTimeout
+                    timeout: Self.remuxPreloadTimeout
                 )
                 if done {
                     let key = AudioCacheManager.cacheKey(title: nextItem.name, sub: self.folderName)
