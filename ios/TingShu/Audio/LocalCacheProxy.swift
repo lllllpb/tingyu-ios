@@ -335,7 +335,7 @@ final class LocalCacheProxy {
 
     private func respondText(_ connection: NWConnection, status: String, body: String) async throws {
         let data = Data(body.utf8)
-        let header = headerText(status: status, headers: [
+        let header = Self.headerText(status: status, headers: [
             ("Content-Type", "text/plain; charset=utf-8"),
             ("Content-Length", "\(data.count)")
         ])
@@ -394,7 +394,7 @@ final class LocalCacheProxy {
         let statusLine: String
         switch resolution {
         case .unsatisfiable:
-            let header = headerText(status: "416 Range Not Satisfiable", headers: [
+            let header = Self.headerText(status: "416 Range Not Satisfiable", headers: [
                 ("Content-Range", "bytes */\(total)"),
                 ("Content-Length", "0")
             ])
@@ -419,7 +419,7 @@ final class LocalCacheProxy {
         if statusLine == "206 Partial Content" {
             headers.append(("Content-Range", "bytes \(start)-\(end)/\(total)"))
         }
-        try await sendAll(connection, Data(headerText(status: statusLine, headers: headers).utf8))
+        try await sendAll(connection, Data(Self.headerText(status: statusLine, headers: headers).utf8))
 
         if request.method == "HEAD" { return }
 
@@ -526,7 +526,7 @@ final class LocalCacheProxy {
                     outHeaders.append(("Content-Range", cr))
                 }
                 let statusLine = status == 206 ? "206 Partial Content" : "200 OK"
-                try await sendAll(connection, Data(headerText(status: statusLine, headers: outHeaders).utf8))
+                try await sendAll(connection, Data(Self.headerText(status: statusLine, headers: outHeaders).utf8))
                 headersSent = true
                 log?.append("proxy.path fallback upstream=\(status) range=\(clientRange ?? "-") ctype=\(ctype ?? "-")")
                 if request.method == "HEAD" {
@@ -577,7 +577,7 @@ final class LocalCacheProxy {
                     outHeaders.append(("Content-Range", cr))
                 }
                 let statusLine = status == 206 ? "206 Partial Content" : "200 OK"
-                try await sendAll(connection, Data(headerText(status: statusLine, headers: outHeaders).utf8))
+                try await sendAll(connection, Data(Self.headerText(status: statusLine, headers: outHeaders).utf8))
                 headersSent = true
                 log?.append("proxy.path fallback upstream=\(status) range=\(clientRange ?? "-") ctype=\(ctype ?? "-")")
                 if request.method == "HEAD" { return }
@@ -598,7 +598,7 @@ final class LocalCacheProxy {
     /// 带 Range 直连上游；401/403/404 时重新 resolve 重试一次。
     private func directFetch(entry: ProxyEntry, offset: Int64, length: Int) async -> Data? {
         // 阶段 A：调用方持有的是 ProxyEntry 值拷贝，前一阵块 reresolve 已写回 entries，这里重读最新直链
-        let latest = entry(forToken: entry.token) ?? entry
+        let latest = self.entry(forToken: entry.token) ?? entry
         var urlString = latest.url
         var headers = latest.headers
         let end = offset + Int64(max(0, length - 1))
