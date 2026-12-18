@@ -216,9 +216,15 @@ final class QuarkClient {
     }
 
     func resolve(fid: String, cookie: String) async throws -> QuarkResolved {
+        let outcome = try await resolveWithProbe(fid: fid, cookie: cookie, lenientProbe: false)
+        return outcome.resolved
+    }
+
+    /// `lenientProbe` 仅测活（`check`）使用：下载探活非 ok 不抛错，只回一条备注。
+    private func resolveWithProbe(fid: String, cookie: String, lenientProbe: Bool) async throws -> (resolved: QuarkResolved, probeNote: String?) {
         let cookieTag = String(MD5.hex(cookie).prefix(8))
         if let cached = lookupResolvedCache(fid: fid, cookieTag: cookieTag) {
-            return cached
+            return (cached, nil)
         }
 
         let body: [String: Any] = ["fids": [fid]]
@@ -240,10 +246,10 @@ final class QuarkClient {
                     "Referer": TingShuHTTP.quarkReferer,
                     "Cookie": effectiveCookie
                 ]
-                try await probeIfNeeded(cookieTag: cookieTag, urlString: downloadURL, headers: headers)
+                let note = try await probeIfNeeded(cookieTag: cookieTag, urlString: downloadURL, headers: headers, lenient: lenientProbe)
                 let resolved = QuarkResolved(url: downloadURL, headers: headers)
                 storeResolvedCache(fid: fid, resolved: resolved, cookieTag: cookieTag)
-                return resolved
+                return (resolved, note)
             } catch let error as QuarkError {
                 if error == .invalidCookie { throw error }
                 lastError = error
@@ -318,7 +324,8 @@ final class QuarkClient {
     }
 
     static func probeVerdict(status: Int, contentType: String?, head: Data) -> ProbeVerdict {
-        if status == 401 || status == 403 { return .invalidCookie }
+        // CDN 403 不证明 Cookie 失效（Cookie 有效性只由 API 的 401/403/require_login 判定）
+        if status == 401 { return .invalidCookie }
         // 阶段 C：CDN 412（预条件失败，常见于 Cookie/直链不同步）按告警失败返回，由缓存/代理层重解析。
         if status == 412 { return .failed(412) }
         guard status == 200 || status == 206 else { return .failed(status) }
@@ -329,12 +336,24 @@ final class QuarkClient {
         return .ok
     }
 
+    /// 测活（`check`）里的下载探活备注：非 ok 只作提示，不阻断保存。
+    static func probeNote(for verdict: ProbeVerdict, status: Int) -> String? {
+        switch verdict {
+        case .ok: return nil
+        case .invalidCookie, .failed: return "下载探活 status=\(status)"
+        case .notAudio: return "直链返回非音频内容"
+        }
+    }
+
     /// 直链探活：`Range: bytes=0-63`（≥4 字节才够魔数判定），按 Cookie 指纹 5 分钟节流一次（直链每次签名不同，不按 URL 节流）。
     /// 仅 200/206 且载荷是音频写时间戳；401/403 → Cookie 失效并清零；网络抖动不写时间戳也不阻断播放。
     /// 阶段 A：最多读 64 字节（防上游忽略 Range 回 200 整文件读入内存）+ 拒收 200+JSON 失效体。
-    private func probeIfNeeded(cookieTag: String, urlString: String, headers: [String: String]) async throws {
-        if !shouldProbe(cookieTag) { return }
-        guard let url = URL(string: urlString) else { throw QuarkError.network("下载地址无效") }
+    private func probeIfNeeded(cookieTag: String, urlString: String, headers: [String: String], lenient: Bool = false) async throws -> String? {
+        if !shouldProbe(cookieTag) { return nil }
+        guard let url = URL(string: urlString) else {
+            if lenient { return "下载地址无效" }
+            throw QuarkError.network("下载地址无效")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 4
@@ -346,7 +365,7 @@ final class QuarkClient {
             var head = Data()
 #if canImport(Darwin)
             let (bytes, response) = try await probeSession.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { return }
+            guard let http = response as? HTTPURLResponse else { return nil }
             status = http.statusCode
             ctype = http.value(forHTTPHeaderField: "Content-Type")
             if status == 200 || status == 206 {
@@ -359,32 +378,41 @@ final class QuarkClient {
 #else
             // Linux（单测/编译环境）无 URLSession.bytes(for:)
             let (data, response) = try await probeSession.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return }
+            guard let http = response as? HTTPURLResponse else { return nil }
             status = http.statusCode
             ctype = http.value(forHTTPHeaderField: "Content-Type")
             head = Data(data.prefix(64))
 #endif
-            switch Self.probeVerdict(status: status, contentType: ctype, head: head) {
+            let verdict = Self.probeVerdict(status: status, contentType: ctype, head: head)
+            switch verdict {
             case .ok:
                 recordProbe(cookieTag)
+                return nil
             case .invalidCookie:
                 clearProbe(cookieTag)
+                if lenient { return Self.probeNote(for: verdict, status: status) }
                 throw QuarkError.invalidCookie
             case .notAudio:
                 clearProbe(cookieTag)
+                if lenient { return Self.probeNote(for: verdict, status: status) }
                 throw QuarkError.http("直链返回非音频内容")
-            case .failed(let status):
-                if status == 412 {
+            case .failed(let failedStatus):
+                if failedStatus == 412 {
                     clearProbe(cookieTag)
                     log?.append("quark.probe warn status=412 precondition_failed → 下次重新探活")
                 } else {
-                    log?.append("quark.probe warn status=\(status)")
+                    log?.append("quark.probe warn status=\(failedStatus)")
                 }
+                if lenient { return Self.probeNote(for: verdict, status: status) }
+                return nil
             }
         } catch let error as QuarkError {
+            if lenient { return error.localizedDescription }
             throw error
         } catch {
             // 探活网络抖动不阻断播放，不写时间戳（下次仍可再探）
+            if lenient { return "下载探活网络错误" }
+            return nil
         }
     }
 
@@ -435,19 +463,39 @@ final class QuarkClient {
     }
 
     func check(cookie: String) async throws -> String {
-        let root = try await list(fid: "0", cookie: cookie, page: 1, size: 50)
-        var file = root.items.first(where: { !$0.dir })
-        if file == nil {
-            // Api.java:111-135：根目录只有「来自：分享」等目录时，进首个普通目录找测活文件
-            if let dir = root.items.first(where: { $0.dir && !$0.name.contains("来自：分享") }) {
-                let sub = try await list(fid: dir.id, cookie: cookie, page: 1, size: 50)
-                file = sub.items.first(where: { !$0.dir })
+        let names = Source.cookieKeyNames(cookie)
+        let preview = names.prefix(8).joined(separator: ",") + (names.count > 8 ? ",…" : "")
+        log?.append("cookie.parse keys=\(names.count) names=\(preview)")
+        do {
+            let root = try await list(fid: "0", cookie: cookie, page: 1, size: 50)
+            var file = root.items.first(where: { !$0.dir })
+            if file == nil {
+                // Api.java:111-135：根目录只有「来自：分享」等目录时，进首个普通目录找测活文件
+                if let dir = root.items.first(where: { $0.dir && !$0.name.contains("来自：分享") }) {
+                    let sub = try await list(fid: dir.id, cookie: cookie, page: 1, size: 50)
+                    file = sub.items.first(where: { !$0.dir })
+                }
             }
+            guard let file else {
+                return "已连接夸克网盘（根目录暂无可测试文件）"
+            }
+            // 列表成功即 Cookie 有效；下载探活/412/网络错误只作备注，不阻断保存
+            do {
+                let outcome = try await resolveWithProbe(fid: file.id, cookie: cookie, lenientProbe: true)
+                if let note = outcome.probeNote, !note.isEmpty {
+                    log?.append("quark.check probe_soft_note=\(note) keys=\(names.count)")
+                    return "已连接夸克（\(note)）"
+                }
+                return "已能正常下载：\(file.name)"
+            } catch let error as QuarkError where error == .invalidCookie {
+                throw error
+            } catch {
+                let reason = (error as? QuarkError ?? .network(error.localizedDescription)).errorDescription ?? error.localizedDescription
+                log?.append("quark.check resolve_soft_fail=\(reason) keys=\(names.count)")
+                return "已连接夸克（直链解析未完成：\(reason)）"
+            }
+        } catch {
+            throw QuarkError.http(error.localizedDescription + Source.cookieFieldHint(names))
         }
-        guard let file else {
-            return "已连接夸克网盘（根目录暂无可测试文件）"
-        }
-        _ = try await resolve(fid: file.id, cookie: cookie)
-        return "已能正常下载：\(file.name)"
     }
 }

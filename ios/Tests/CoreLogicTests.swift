@@ -728,10 +728,22 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mpeg", head: head), .ok)
         XCTAssertEqual(QuarkClient.probeVerdict(status: 206, contentType: "application/octet-stream", head: head), .ok)
         XCTAssertEqual(QuarkClient.probeVerdict(status: 401, contentType: nil, head: Data()), .invalidCookie)
-        XCTAssertEqual(QuarkClient.probeVerdict(status: 403, contentType: nil, head: Data()), .invalidCookie)
+        // CDN 403 归为失败（测活备注），只有 API 401/403/require_login 才判 Cookie 失效
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 403, contentType: nil, head: Data()), .failed(403))
         XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "application/json", head: Data("{\"status\":401}".utf8)), .notAudio)
         XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mpeg", head: Data("{\"status\":401}".utf8)), .notAudio)
         XCTAssertEqual(QuarkClient.probeVerdict(status: 500, contentType: nil, head: Data()), .failed(500))
+    }
+
+    func testProbe403SoftNoteDoesNotInvalidateCookie() {
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 403, contentType: "application/json", head: Data()), .failed(403))
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 401, contentType: nil, head: Data()), .invalidCookie)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 412, contentType: nil, head: Data()), .failed(412))
+        XCTAssertEqual(QuarkClient.probeNote(for: .failed(403), status: 403), "下载探活 status=403")
+        XCTAssertEqual(QuarkClient.probeNote(for: .failed(412), status: 412), "下载探活 status=412")
+        XCTAssertEqual(QuarkClient.probeNote(for: .invalidCookie, status: 401), "下载探活 status=401")
+        XCTAssertEqual(QuarkClient.probeNote(for: .notAudio, status: 200), "直链返回非音频内容")
+        XCTAssertNil(QuarkClient.probeNote(for: .ok, status: 206))
     }
 
     /// 阶段 A P0 回归：探活改 Range: bytes=0-63 后，64B 正常音频必须放行；<4B 截断响应不得误杀。
@@ -2745,6 +2757,77 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(Source.normalizeCookie("a=1; b=2;"), "a=1; b=2")
         let multiLine = "Co" + "okie: " + "k1=v1" + "\nsecond line"
         XCTAssertEqual(Source.normalizeCookie(multiLine), "k1=v1")
+    }
+
+    // MARK: - 137 Cookie 解析（表驱动；夹具只取 NAS 配置里的键名，值全部为合成占位）
+
+    private static let cookie137Keys: [String] = [
+        "b-user-id", "_UP_A4A_11_", "_qk_bx_ck_v1", "_c_WBKFRo", "__wpkreporterwid_",
+        "__kps", "__ktd", "__uid", "__sdid", "isg", "tfstk", "__pus", "__kp", "ctoken",
+        "web-grey-id", "web-grey-id.sig", "grey-id", "grey-id.sig", "isQuark", "isQuark.sig", "__puus"
+    ]
+
+    private static let cookie137Pairs: [String] = cookie137Keys.enumerated().map {
+        "\($1)=v\(String(format: "%02d", $0))"
+    }
+
+    func testNormalizeCookie137TableDriven() {
+        let pairs = Self.cookie137Pairs
+        let keys = Self.cookie137Keys
+        XCTAssertEqual(pairs.count, 21)
+        let joined = pairs.joined(separator: "; ")
+
+        let perLine = pairs.joined(separator: "\n")
+        let tabbed = keys.enumerated().map { "\($1)\tv\(String(format: "%02d", $0))" }.joined(separator: "\n")
+        let tableWithHeader = "Name\tValue\n" + tabbed
+        let tableWithExtraColumns = "Name\tValue\tDomain\tPath\n" + keys.enumerated()
+            .map { "\($1)\tv\(String(format: "%02d", $0))\t.quark.cn\t/" }.joined(separator: "\n")
+        var wrappedInputPairs = pairs
+        wrappedInputPairs[0] = "\(keys[0])=v00par\nt2"
+        let wrapped = wrappedInputPairs.joined(separator: "\n")
+        let wrappedExpected = (["\(keys[0])=v00part2"] + Array(pairs.dropFirst(1))).joined(separator: "; ")
+        let jsonArray = "[\"" + joined + "\"]"
+        let jsonCookieField = "{\"cookie\":\"" + joined + "\"}"
+        let jsonCookiesArray = "{\"cookies\":[\"" + joined + "\"]}"
+        let cookiePrefixed = "Co" + "okie: " + joined
+        let trailingNote = joined + "\n说明：以上内容从浏览器开发者工具复制，仅供参考"
+        let fullWidth = joined.replacingOccurrences(of: ";", with: "；")
+            .replacingOccurrences(of: "=", with: "＝")
+
+        let cases: [(name: String, input: String, expected: String)] = [
+            ("单行", joined, joined),
+            ("单行尾分号", joined + ";", joined),
+            ("逐行", perLine, joined),
+            ("Tab 表格", tabbed, joined),
+            ("Tab 表格含表头", tableWithHeader, joined),
+            ("Tab 表格含额外列", tableWithExtraColumns, joined),
+            ("折行续接", wrapped, wrappedExpected),
+            ("JSON 字符串数组", jsonArray, joined),
+            ("JSON cookie 字段", jsonCookieField, joined),
+            ("JSON cookies 数组", jsonCookiesArray, joined),
+            ("Cookie 前缀", cookiePrefixed, joined),
+            ("尾随说明行", trailingNote, joined),
+            ("全角分号等号", fullWidth, joined),
+        ]
+        for c in cases {
+            XCTAssertEqual(Source.normalizeCookie(c.input), c.expected, c.name)
+        }
+
+        XCTAssertEqual(Source.normalizeCookie("{\"a\":\"1\",\"b\":\"2\"}"), "a=1; b=2")
+        XCTAssertEqual(Source.normalizeCookie("a=1; a=2"), "a=2")
+        XCTAssertEqual(Source.normalizeCookie("a=1; b=2;"), "a=1; b=2")
+        XCTAssertEqual(Source.normalizeCookie(""), "")
+    }
+
+    func testCookie137KeyNamesAndFieldHint() {
+        let joined = Self.cookie137Pairs.joined(separator: "; ")
+        XCTAssertEqual(Source.cookieKeyNames(joined), Self.cookie137Keys)
+        XCTAssertEqual(Source.cookieKeyNames("a=1\nb=2"), ["a", "b"])
+        XCTAssertEqual(
+            Source.cookieFieldHint(Self.cookie137Keys),
+            "（解析到 21 个字段: b-user-id,_UP_A4A_11_,_qk_bx_ck_v1,_c_WBKFRo,__wpkreporterwid_…）"
+        )
+        XCTAssertEqual(Source.cookieFieldHint([]), "（解析到 0 个字段）")
     }
 
     // MARK: - 阶段 F 反馈：结构化解名 / 结构归并 / 手动刮削 / 手动合并
