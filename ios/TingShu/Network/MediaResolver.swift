@@ -10,7 +10,7 @@ struct ResolvedMedia: Equatable {
 }
 
 /// 三类来源的统一入口（listAll / resolve / check / 刮削编排）。
-final class MediaResolver {
+final class MediaResolver: @unchecked Sendable {
     let quark: QuarkClient
     let webdav: WebDAVClient
     let local: LocalFolderClient

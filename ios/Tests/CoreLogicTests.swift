@@ -158,6 +158,18 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(RetryPolicy.decide(state: &state, isPlaying: false, isLocalSource: true), .giveUp(errorMessage: true))
     }
 
+    func testErrorDebounceIsPerGeneration() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        // 同代 4s 内重复错误被去抖（边界 3.99s 仍去抖，4.0s 放行）
+        XCTAssertTrue(RetryPolicy.shouldDebounceError(lastErrorAt: t0, lastErrorGeneration: 3, generation: 3, now: t0.addingTimeInterval(1.5)))
+        XCTAssertTrue(RetryPolicy.shouldDebounceError(lastErrorAt: t0, lastErrorGeneration: 3, generation: 3, now: t0.addingTimeInterval(3.99)))
+        XCTAssertFalse(RetryPolicy.shouldDebounceError(lastErrorAt: t0, lastErrorGeneration: 3, generation: 3, now: t0.addingTimeInterval(4.0)))
+        // 跨 generation 立即放行：新失败不能被上一代去抖吞掉
+        XCTAssertFalse(RetryPolicy.shouldDebounceError(lastErrorAt: t0, lastErrorGeneration: 3, generation: 4, now: t0.addingTimeInterval(0.1)))
+        // 尚未记录过错误
+        XCTAssertFalse(RetryPolicy.shouldDebounceError(lastErrorAt: .distantPast, lastErrorGeneration: -1, generation: 1, now: t0))
+    }
+
     // MARK: - 刮削命名
 
     func testParseNameBasics() {
@@ -633,4 +645,577 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(log.dump().contains("line-299"))
         XCTAssertFalse(log.dump().split(separator: "\n").contains { $0.hasSuffix("line-0") })
     }
+
+    // MARK: - 阶段 A：音频载荷校验 / 坏缓存清理 / 诊断格式 / 代理线协议
+
+    func testAudioMagicRecognizesContainersAndRejectsJSONHTML() {
+        let id3 = Data([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB])
+        XCTAssertEqual(AudioMagic.sniff(id3), .mp3)
+        XCTAssertTrue(AudioMagic.isLikelyAudio(id3))
+
+        let mpegFrame = Data([0xFF, 0xFB, 0x90, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertEqual(AudioMagic.sniff(mpegFrame), .mp3)
+        let adts = Data([0xFF, 0xF1, 0x50, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        XCTAssertEqual(AudioMagic.sniff(adts), .aac)
+
+        let ftyp = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20])
+        XCTAssertEqual(AudioMagic.sniff(ftyp), .mp4)
+
+        var riff = Data("RIFF".utf8)
+        riff.append(contentsOf: [0, 0, 0, 0])
+        riff.append(Data("WAVE".utf8))
+        XCTAssertEqual(AudioMagic.sniff(riff), .wav)
+        XCTAssertEqual(AudioMagic.sniff(Data("fLaC".utf8) + Data(repeating: 0, count: 8)), .flac)
+        XCTAssertEqual(AudioMagic.sniff(Data("OggS".utf8) + Data(repeating: 0, count: 8)), .ogg)
+
+        let json = Data("{\"status\":401,\"code\":31004,\"message\":\"st invalid\"}".utf8)
+        XCTAssertNil(AudioMagic.sniff(json))
+        XCTAssertFalse(AudioMagic.isLikelyAudio(json))
+        let html = Data("<!DOCTYPE html><html><body>error</body></html>".utf8)
+        XCTAssertFalse(AudioMagic.isLikelyAudio(html))
+        XCTAssertFalse(AudioMagic.isLikelyAudio(Data([0x49, 0x44])))
+    }
+
+    func testAudioResponsePolicyContentTypeAndRangeHelpers() {
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("audio/mpeg"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("audio/mp4; charset=binary"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType("application/octet-stream"))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType(nil))
+        XCTAssertTrue(AudioResponsePolicy.isAcceptableContentType(""))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("text/plain"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("text/html; charset=utf-8"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("application/json;charset=UTF-8"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("application/xml"))
+        XCTAssertFalse(AudioResponsePolicy.isAcceptableContentType("image/jpeg"))
+
+        XCTAssertTrue(AudioResponsePolicy.shouldReresolve(status: 401))
+        XCTAssertTrue(AudioResponsePolicy.shouldReresolve(status: 403))
+        XCTAssertTrue(AudioResponsePolicy.shouldReresolve(status: 404))
+        XCTAssertFalse(AudioResponsePolicy.shouldReresolve(status: 400))
+        XCTAssertFalse(AudioResponsePolicy.shouldReresolve(status: 500))
+
+        // 206 Content-Range 起点校验
+        XCTAssertTrue(AudioResponsePolicy.contentRangeStartMismatch(contentRange: "bytes 100-199/1000", expectedStart: 200))
+        XCTAssertFalse(AudioResponsePolicy.contentRangeStartMismatch(contentRange: "bytes 200-299/1000", expectedStart: 200))
+        XCTAssertFalse(AudioResponsePolicy.contentRangeStartMismatch(contentRange: "bytes */1000", expectedStart: 200))
+        XCTAssertFalse(AudioResponsePolicy.contentRangeStartMismatch(contentRange: nil, expectedStart: 200))
+    }
+
+    func testRedirectHeadersPreserveCookieStripAuthCrossHost() {
+        let original = [
+            "Cookie": "k=v",
+            "Referer": "https://pan.quark.cn/",
+            "User-Agent": "UA",
+            "Authorization": "Basic abc",
+            "Host": "a.example",
+            "Content-Length": "10"
+        ]
+        let same = AudioResponsePolicy.redirectHeaders(from: original, fromHost: "cdn.example.com", toHost: "CDN.example.com")
+        XCTAssertEqual(same["Cookie"], "k=v")
+        XCTAssertEqual(same["Authorization"], "Basic abc")
+        XCTAssertNil(same["Host"])
+        XCTAssertNil(same["Content-Length"])
+        XCTAssertEqual(same["Referer"], "https://pan.quark.cn/")
+
+        let cross = AudioResponsePolicy.redirectHeaders(from: original, fromHost: "pan.example.com", toHost: "cdn.example.net")
+        XCTAssertEqual(cross["Cookie"], "k=v")
+        XCTAssertEqual(cross["User-Agent"], "UA")
+        XCTAssertNil(cross["Authorization"])
+    }
+
+    func testQuarkProbeVerdictRejectsJSONAndInvalidCookie() {
+        let head = Data([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0, 0, 0, 0xFF, 0xFB])
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mpeg", head: head), .ok)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 206, contentType: "application/octet-stream", head: head), .ok)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 401, contentType: nil, head: Data()), .invalidCookie)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 403, contentType: nil, head: Data()), .invalidCookie)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "application/json", head: Data("{\"status\":401}".utf8)), .notAudio)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mpeg", head: Data("{\"status\":401}".utf8)), .notAudio)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 500, contentType: nil, head: Data()), .failed(500))
+    }
+
+    /// 阶段 A P0 回归：探活改 Range: bytes=0-63 后，64B 正常音频必须放行；<4B 截断响应不得误杀。
+    func testQuarkProbeVerdictAccepts64ByteAudioAndShortHead() {
+        let m4a = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20] + Array(repeating: 0x00, count: 52))
+        XCTAssertEqual(m4a.count, 64)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 206, contentType: "audio/mp4", head: m4a), .ok)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mp4", head: m4a), .ok)
+        // <4 字节无法判定容器：放行，交给播放期缓存泵校验
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 206, contentType: "application/octet-stream", head: Data([0x49, 0x44])), .ok)
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 206, contentType: nil, head: Data()), .ok)
+        // ≥4 字节且非音频仍必须拒收
+        XCTAssertEqual(QuarkClient.probeVerdict(status: 200, contentType: "audio/mpeg", head: Data("<html>".utf8)), .notAudio)
+    }
+
+    func testAudioMagicEBMLHeaderAndRejectsAsciiEBML() {
+        XCTAssertEqual(AudioMagic.sniff(Data([0x1A, 0x45, 0xDF, 0xA3])), .mkv)
+        XCTAssertNil(AudioMagic.sniff(Data("EBML".utf8)))
+    }
+
+    func testSanitizeCorruptAudioCacheRemovesJSONAndTinyFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ts-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = AudioCacheManager(root: root)
+
+        // 1) 47 字节 JSON 坏体（曾被当音频缓存并标记完成）
+        let badKey = AudioCacheManager.cacheKey(title: "第1集", sub: "书")
+        try Data("{\"status\":401,\"message\":\"require_login\"}".utf8).write(to: cache.audioFile(key: badKey))
+        cache.storeSize(47, key: badKey)
+        XCTAssertTrue(cache.sanitizeAudioCache(key: badKey))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.audioFile(key: badKey).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.sizeFile(key: badKey).path))
+
+        // 2) < 1KB 的小文件也判坏
+        let tinyKey = AudioCacheManager.cacheKey(title: "第2集", sub: "书")
+        try Data(repeating: 0x11, count: 500).write(to: cache.audioFile(key: tinyKey))
+        XCTAssertTrue(cache.sanitizeAudioCache(key: tinyKey))
+
+        // 3) 合法音频头 + ≥1KB 保留
+        let goodKey = AudioCacheManager.cacheKey(title: "第3集", sub: "书")
+        var good = Data([0x49, 0x44, 0x33, 0x04])
+        good.append(Data(repeating: 0x55, count: 2000))
+        try good.write(to: cache.audioFile(key: goodKey))
+        XCTAssertFalse(cache.sanitizeAudioCache(key: goodKey))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cache.audioFile(key: goodKey).path))
+
+        // 4) 批量扫描把另一个坏体也清掉
+        let bad2 = AudioCacheManager.cacheKey(title: "第4集", sub: "书")
+        try Data("<html>bad gateway</html>".utf8).write(to: cache.audioFile(key: bad2))
+        XCTAssertEqual(cache.sanitizeCorruptAudio(), 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.audioFile(key: bad2).path))
+
+        // 5) AudioCacheSession 冷启动自检：坏缓存不进入 cacheEnd/totalSize
+        try Data("{\"status\":401}".utf8).write(to: cache.audioFile(key: badKey))
+        cache.storeSize(14, key: badKey)
+        let session = AudioCacheSession(key: badKey, cache: cache, quark: QuarkClient(), log: DiagnosticLog())
+        let snap = session.snapshot()
+        XCTAssertEqual(snap.cacheEnd, 0)
+        XCTAssertEqual(snap.totalSize, -1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.audioFile(key: badKey).path))
+    }
+
+    func testDiagnosticFormatDescribesUnderlyingError() {
+        let underlying = NSError(domain: "NSURLErrorDomain", code: -1008, userInfo: [NSLocalizedDescriptionKey: "resource unavailable"])
+        let error = NSError(domain: "AVFoundationErrorDomain", code: -11828, userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "Cannot Open"])
+        let text = DiagnosticFormat.describe(error)
+        XCTAssertTrue(text.contains("domain=AVFoundationErrorDomain"))
+        XCTAssertTrue(text.contains("code=-11828"))
+        XCTAssertTrue(text.contains("underlying=NSURLErrorDomain:-1008"))
+        XCTAssertTrue(text.contains("desc=Cannot Open"))
+        XCTAssertEqual(DiagnosticFormat.describe(nil), "error=nil")
+        XCTAssertEqual(DiagnosticFormat.host(URL(string: "http://127.0.0.1:8080/s/abc?token=secret")), "127.0.0.1")
+    }
+
+    func testProxyWireRangePassthroughAndCloseHeader() {
+        let head = "GET /s/abc123 HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-1\r\nAccept:*/*\r\n\r\n"
+        let req = ProxyWire.parseRequest(head)
+        XCTAssertEqual(req?.method, "GET")
+        XCTAssertEqual(req?.rangeStart, 0)
+        XCTAssertEqual(req?.rangeEnd, 1)
+        XCTAssertEqual(ProxyWire.passthroughRange(req!), "bytes=0-1")
+
+        let suffix = "GET /s/a.b.flac HTTP/1.1\r\nRange: bytes=-500\r\n\r\n"
+        XCTAssertEqual(ProxyWire.passthroughRange(ProxyWire.parseRequest(suffix)!), "bytes=-500")
+
+        let noRange = ProxyWire.parseRequest("GET /s/a.mp3 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        XCTAssertNil(ProxyWire.passthroughRange(noRange!))
+        XCTAssertNil(ProxyWire.parseRequest("nonsense"))
+
+        // 响应发完走 Connection: close + finalMessage（FIN）优雅收尾，而不是直接 RST
+        let header = ProxyWire.headerText(status: "206 Partial Content", headers: [
+            ("Content-Type", "audio/mpeg"),
+            ("Content-Range", "bytes 0-1/1000")
+        ])
+        XCTAssertTrue(header.hasPrefix("HTTP/1.1 206 Partial Content\r\n"))
+        XCTAssertTrue(header.contains("Content-Range: bytes 0-1/1000\r\n"))
+        XCTAssertTrue(header.hasSuffix("Connection: close\r\n\r\n"))
+
+        XCTAssertEqual(ProxyWire.contentType(for: "mp3"), "audio/mpeg")
+        XCTAssertEqual(ProxyWire.contentType(for: "M4B"), "audio/mp4")
+        XCTAssertEqual(ProxyWire.preferredContentType(upstream: "audio/mpeg", ext: "m4b"), "audio/mpeg")
+        XCTAssertEqual(ProxyWire.preferredContentType(upstream: nil, ext: "m4b"), "audio/mp4")
+        XCTAssertEqual(ProxyWire.preferredContentType(upstream: "  ", ext: "flac"), "audio/flac")
+    }
+
+    func testShouldDirectFetchSkipsSequentialWaitForRandomAccess() {
+        // 顺序读：紧贴泵尾，继续等缓存
+        XCTAssertFalse(ProxyWire.shouldDirectFetch(cursor: 0, cacheEnd: 0, finished: false))
+        XCTAssertFalse(ProxyWire.shouldDirectFetch(cursor: 400 * 1024, cacheEnd: 0, finished: false))
+        // A10：跨区随机读（>512KB 缺口，如 M4B 尾部 moov）→ 直接直取，不傻等 30s
+        XCTAssertTrue(ProxyWire.shouldDirectFetch(cursor: 900 * 1024, cacheEnd: 0, finished: false))
+        XCTAssertTrue(ProxyWire.shouldDirectFetch(cursor: 5_000_000, cacheEnd: 1_000_000, finished: false))
+        // 泵已结束但未覆盖（失败/截断）→ 直接直取
+        XCTAssertTrue(ProxyWire.shouldDirectFetch(cursor: 100, cacheEnd: 100, finished: true))
+        // 泵正常结束且已覆盖该偏移（finished 时 cursor < cacheEnd）→ 走缓存读取
+        XCTAssertFalse(ProxyWire.shouldDirectFetch(cursor: 100, cacheEnd: 1000, finished: true))
+    }
+
+    // MARK: - 阶段 B：书库扫描 / 书名清洗 / 四级封面链 / 迁移
+
+    private final class FakeListing: DirectoryListing {
+        var tree: [String: [MediaItem]]
+        var calls: [String] = []
+        init(tree: [String: [MediaItem]]) { self.tree = tree }
+        func list(source: Source, dirId: String) async throws -> [MediaItem] {
+            calls.append(dirId)
+            return tree[dirId] ?? []
+        }
+    }
+
+    private final class ProviderProbe: @unchecked Sendable {
+        var directoryCalls = 0
+        var baikeCalls = 0
+        var sogouCalls = 0
+        var bingCalls = 0
+        var queries: [String] = []
+        var directoryURL: String?
+        var baikeHit: BaikeHit?
+        var sogou: [String] = []
+        var bing: [String] = []
+    }
+
+    private func makeCoverScraper(_ probe: ProviderProbe) -> CoverScraper {
+        CoverScraper(
+            directoryProvider: { [probe] _ in
+                probe.directoryCalls += 1
+                return probe.directoryURL
+            },
+            baikeLookup: { [probe] _ in
+                probe.baikeCalls += 1
+                return probe.baikeHit
+            },
+            sogouSearch: { [probe] q in
+                probe.sogouCalls += 1
+                probe.queries.append("sogou:\(q)")
+                return probe.sogou
+            },
+            bingSearch: { [probe] q in
+                probe.bingCalls += 1
+                probe.queries.append("bing:\(q)")
+                return probe.bing
+            }
+        )
+    }
+
+    func testLibraryScannerFindsNestedLeafBooksAndIgnoresJunk() async {
+        let rootItems: [MediaItem] = [
+            MediaItem(id: "d-yinshu", name: "音书", dir: true),
+            MediaItem(id: "d-eadir", name: "@eaDir", dir: true),
+            MediaItem(id: "d-hidden", name: ".hidden", dir: true),
+            MediaItem(id: "d-covers", name: "Covers", dir: true),
+            MediaItem(id: "d-mac", name: "__MACOSX", dir: true),
+            MediaItem(id: "d-thumbs", name: "Thumbs", dir: true),
+            MediaItem(id: "d-second", name: "第二本书", dir: true)
+        ]
+        let yinshuItems = [MediaItem(id: "d-yousheng", name: "有声", dir: true)]
+        let youshengItems = [MediaItem(id: "d-nv", name: "我的26岁女房客", dir: true)]
+        var nvItems: [MediaItem] = (1...10).map { MediaItem(id: "f\($0)", name: "第\($0)集.mp3", dir: false, size: 1000, ext: "mp3") }
+        nvItems.append(MediaItem(id: "img-cover", name: "cover.jpg", dir: false, ext: "jpg"))
+        nvItems.append(MediaItem(id: "readme", name: "说明.txt", dir: false, ext: "txt"))
+        let secondItems: [MediaItem] = [
+            MediaItem(id: "b1", name: "01.m4b", dir: false, size: 500, ext: "m4b"),
+            MediaItem(id: "b2", name: "02.m4b", dir: false, size: 500, ext: "m4b"),
+            MediaItem(id: "img-folder", name: "folder.png", dir: false, ext: "png")
+        ]
+        let listing = FakeListing(tree: [
+            "": rootItems,
+            "d-yinshu": yinshuItems,
+            "d-yousheng": youshengItems,
+            "d-nv": nvItems,
+            "d-second": secondItems,
+            "d-eadir": [MediaItem(id: "x", name: "x.mp3", dir: false, ext: "mp3")],
+            "d-hidden": [MediaItem(id: "y", name: "y.mp3", dir: false, ext: "mp3")],
+            "d-covers": [MediaItem(id: "z", name: "z.mp3", dir: false, ext: "mp3")],
+            "d-mac": [MediaItem(id: "m", name: "m.mp3", dir: false, ext: "mp3")],
+            "d-thumbs": [MediaItem(id: "t", name: "t.mp3", dir: false, ext: "mp3")]
+        ])
+        let source = Source(id: "s1", type: .webdav, name: "我的 WebDAV")
+        let root = LibraryRoot(id: "r1", sourceId: "s1", dirId: "", dirPath: "", displayName: "书库")
+        var lastProgress: ScanProgress?
+        let result = await LibraryScanner(listing: listing).scan(root: root, source: source, progress: { lastProgress = $0 })
+
+        XCTAssertEqual(result.books.count, 2)
+        XCTAssertFalse(listing.calls.contains("d-eadir"))
+        XCTAssertFalse(listing.calls.contains("d-hidden"))
+        XCTAssertFalse(listing.calls.contains("d-covers"))
+        XCTAssertFalse(listing.calls.contains("d-mac"))
+        XCTAssertFalse(listing.calls.contains("d-thumbs"))
+
+        let nv = result.books.first { $0.folderName == "我的26岁女房客" }
+        XCTAssertNotNil(nv)
+        XCTAssertEqual(nv?.title, "我的26岁女房客")
+        XCTAssertEqual(nv?.trackCount, 10)
+        XCTAssertEqual(nv?.totalSize, 10000)
+        XCTAssertEqual(nv?.coverItemId, "img-cover")
+        XCTAssertEqual(nv?.sourceId, "s1")
+        XCTAssertEqual(nv?.rootId, "r1")
+        XCTAssertEqual(nv?.dirId, "d-nv")
+        XCTAssertTrue(nv?.dirPath.hasSuffix("书库/音书/有声/我的26岁女房客") == true)
+        if let nv { XCTAssertEqual(result.coverItems[nv.id]?.id, "img-cover") }
+
+        let second = result.books.first { $0.folderName == "第二本书" }
+        XCTAssertEqual(second?.trackCount, 2)
+        XCTAssertEqual(second?.coverItemId, "img-folder")
+        XCTAssertEqual(result.scannedDirs, 5)
+        XCTAssertEqual(lastProgress?.scannedDirs, 5)
+        XCTAssertEqual(lastProgress?.foundBooks, 1)
+    }
+
+    func testLibraryScannerMaxDepthCycleAndCancellation() async {
+        let source = Source(id: "s1", type: .webdav, name: "源")
+        let deep = FakeListing(tree: [
+            "": [MediaItem(id: "a", name: "a", dir: true)],
+            "a": [MediaItem(id: "b", name: "b", dir: true)],
+            "b": [MediaItem(id: "c", name: "c", dir: true)],
+            "c": [MediaItem(id: "d", name: "d", dir: true)],
+            "d": [MediaItem(id: "leaf1", name: "1.mp3", dir: false, ext: "mp3")]
+        ])
+        let shallow = await LibraryScanner(listing: deep).scan(
+            root: LibraryRoot(id: "r", sourceId: "s1", dirId: "", displayName: "书库", maxDepth: 2),
+            source: source
+        )
+        XCTAssertEqual(shallow.scannedDirs, 3)
+        XCTAssertTrue(shallow.books.isEmpty)
+
+        let cyclic = FakeListing(tree: [
+            "": [MediaItem(id: "a", name: "a", dir: true)],
+            "a": [MediaItem(id: "", name: "回根", dir: true), MediaItem(id: "a", name: "自环", dir: true)]
+        ])
+        let cycleResult = await LibraryScanner(listing: cyclic).scan(
+            root: LibraryRoot(id: "r", sourceId: "s1", dirId: "", displayName: "书库", maxDepth: 8),
+            source: source
+        )
+        XCTAssertEqual(cycleResult.scannedDirs, 2)
+        XCTAssertEqual(cyclic.calls.filter { $0.isEmpty }.count, 1)
+
+        // 协作取消：首次 list 返回前取消当前任务 → 本轮立即收尾，不继续下钻
+        final class CancellingListing: DirectoryListing {
+            var calls = 0
+            func list(source: Source, dirId: String) async throws -> [MediaItem] {
+                calls += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+                return [
+                    MediaItem(id: "a", name: "a", dir: true),
+                    MediaItem(id: "x", name: "x.mp3", dir: false, ext: "mp3")
+                ]
+            }
+        }
+        let cancelling = CancellingListing()
+        let cancelled = await LibraryScanner(listing: cancelling).scan(
+            root: LibraryRoot(id: "r", sourceId: "s1", dirId: "", displayName: "书库"),
+            source: source
+        )
+        XCTAssertEqual(cancelling.calls, 1)
+        XCTAssertEqual(cancelled.scannedDirs, 1)
+        XCTAssertTrue(cancelled.books.isEmpty)
+    }
+
+    func testLibraryScannerMergePreservesScrapedAndLocked() {
+        let scannedA = Book(sourceId: "s1", rootId: "r1", dirId: "d1", dirPath: "新路径/书A", folderName: "书A", title: "书A", coverItemId: "new-cover", trackCount: 12, totalSize: 1200, discoveredAt: 999, scrapedAt: 0)
+        let scannedB = Book(sourceId: "s1", rootId: "r1", dirId: "d2", dirPath: "新路径/书B", folderName: "书B", title: "书B", trackCount: 5, totalSize: 500, discoveredAt: 999, scrapedAt: 0)
+        let oldLocked = Book(id: "s1|d1", sourceId: "s1", rootId: "r1", dirId: "d1", dirPath: "旧路径", folderName: "书A", title: "手动改名", author: "作者甲", desc: "简介", coverURL: "file:///locked.jpg", coverSource: .directory, coverItemId: "old-cover", trackCount: 8, totalSize: 800, discoveredAt: 100, scrapedAt: 200, coverLocked: true)
+        let oldScraped = Book(id: "s1|d2", sourceId: "s1", rootId: "r1", dirId: "d2", dirPath: "旧路径/书B", folderName: "书B", title: "百科书名", author: "作者乙", desc: "乙简介", coverURL: "https://img/b.jpg", coverSource: .baike, trackCount: 3, totalSize: 300, discoveredAt: 150, scrapedAt: 250, coverLocked: false)
+        let orphan = Book(id: "s1|gone", sourceId: "s1", rootId: "r1", dirId: "gone", folderName: "已删除", title: "已删除")
+        let otherRoot = Book(id: "s1|other", sourceId: "s1", rootId: "r2", dirId: "other", folderName: "别的书库", title: "别的书库")
+
+        let merged = LibraryScanner.merge(scanned: [scannedA, scannedB], existing: [oldLocked, oldScraped, orphan, otherRoot], rootId: "r1")
+        XCTAssertNil(merged.first { $0.id == "s1|gone" })
+        XCTAssertNotNil(merged.first { $0.id == "s1|other" })
+        let a = merged.first { $0.id == "s1|d1" }
+        XCTAssertEqual(a?.title, "手动改名")
+        XCTAssertEqual(a?.author, "作者甲")
+        XCTAssertEqual(a?.coverURL, "file:///locked.jpg")
+        XCTAssertEqual(a?.coverSource, .directory)
+        XCTAssertEqual(a?.coverItemId, "old-cover")
+        XCTAssertEqual(a?.coverLocked, true)
+        XCTAssertEqual(a?.trackCount, 12)
+        XCTAssertEqual(a?.totalSize, 1200)
+        XCTAssertEqual(a?.dirPath, "新路径/书A")
+        XCTAssertEqual(a?.discoveredAt, 100)
+        let b = merged.first { $0.id == "s1|d2" }
+        XCTAssertEqual(b?.title, "百科书名")
+        XCTAssertEqual(b?.author, "作者乙")
+        XCTAssertEqual(b?.coverURL, "https://img/b.jpg")
+        XCTAssertEqual(b?.coverSource, .baike)
+        XCTAssertEqual(b?.trackCount, 5)
+        XCTAssertEqual(b?.dirPath, "新路径/书B")
+        XCTAssertEqual(b?.scrapedAt, 250)
+    }
+
+    func testCleanBookTitleStripsNoiseTags() {
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("我的26岁女房客"), "我的26岁女房客")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("[完结]我的26岁女房客（播讲：小航）"), "我的26岁女房客")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("《盗墓笔记》1-500集 MP3"), "盗墓笔记")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("【多人有声剧】三体 全1200回 FLAC 无损"), "三体")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("第1-300集 凡人修仙传"), "凡人修仙传")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("诡秘之主 128k"), "诡秘之主")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("我在精神病院学斩神（精校版）"), "我在精神病院学斩神")
+        XCTAssertEqual(ScrapeNaming.cleanBookTitle("庆余年 第1-300集（有声书）"), "庆余年")
+    }
+
+    func testCoverScraperFourLevelFallbackOrder() async {
+        let book = Book(sourceId: "s1", dirId: "d1", folderName: "我的26岁女房客", title: "我的26岁女房客")
+
+        let p1 = ProviderProbe()
+        p1.directoryURL = "file:///tmp/local-cover.img"
+        let o1 = await makeCoverScraper(p1).scrape(book: book)
+        XCTAssertEqual(o1.coverSource, .directory)
+        XCTAssertEqual(o1.coverURL, "file:///tmp/local-cover.img")
+        XCTAssertEqual(p1.directoryCalls, 1)
+        XCTAssertEqual(p1.baikeCalls, 0)
+        XCTAssertEqual(p1.sogouCalls, 0)
+        XCTAssertEqual(p1.bingCalls, 0)
+
+        let p2 = ProviderProbe()
+        p2.baikeHit = BaikeHit(
+            result: ScrapeResult(title: "我的26岁女房客", author: "作者", desc: "简介", cover: "https://baike.example.com/c.jpg", url: "https://baike/x"),
+            query: "我的26岁女房客"
+        )
+        let o2 = await makeCoverScraper(p2).scrape(book: book)
+        XCTAssertEqual(o2.coverSource, .baike)
+        XCTAssertEqual(o2.coverURL, "https://baike.example.com/c.jpg")
+        XCTAssertEqual(o2.title, "我的26岁女房客")
+        XCTAssertEqual(o2.author, "作者")
+        XCTAssertEqual(o2.desc, "简介")
+        XCTAssertTrue(o2.baikeHit)
+        XCTAssertEqual(p2.sogouCalls, 0)
+        XCTAssertEqual(p2.bingCalls, 0)
+
+        let p3 = ProviderProbe()
+        p3.baikeHit = BaikeHit(result: ScrapeResult(title: "百科书名", author: "作者丙", desc: "简介丙", cover: "", url: ""), query: "我的26岁女房客")
+        p3.sogou = []
+        p3.bing = ["https://img.example.com/cover.jpg"]
+        let o3 = await makeCoverScraper(p3).scrape(book: book)
+        XCTAssertEqual(o3.coverSource, .bing)
+        XCTAssertEqual(o3.coverURL, "https://img.example.com/cover.jpg")
+        XCTAssertEqual(o3.title, "百科书名")
+        XCTAssertEqual(o3.author, "作者丙")
+        XCTAssertEqual(p3.sogouCalls, 1)
+        XCTAssertEqual(p3.bingCalls, 1)
+        XCTAssertTrue(p3.queries.first?.contains("小说封面") == true)
+
+        let p3b = ProviderProbe()
+        p3b.sogou = ["https://pic.example.com/s.jpg"]
+        let o3b = await makeCoverScraper(p3b).scrape(book: book)
+        XCTAssertEqual(o3b.coverSource, .sogou)
+        XCTAssertEqual(p3b.sogouCalls, 1)
+        XCTAssertEqual(p3b.bingCalls, 0)
+
+        let p4 = ProviderProbe()
+        let o4 = await makeCoverScraper(p4).scrape(book: book)
+        XCTAssertEqual(o4.coverSource, .vector)
+        XCTAssertEqual(o4.coverURL, "")
+        XCTAssertFalse(o4.baikeHit)
+
+        var locked = book
+        locked.coverLocked = true
+        locked.title = "锁定书名"
+        locked.coverURL = "https://locked/c.jpg"
+        locked.coverSource = .baike
+        let p5 = ProviderProbe()
+        p5.directoryURL = "file:///should-not-use.img"
+        let o5 = await makeCoverScraper(p5).scrape(book: locked)
+        XCTAssertEqual(o5.coverURL, "https://locked/c.jpg")
+        XCTAssertEqual(o5.coverSource, .baike)
+        XCTAssertEqual(o5.title, "锁定书名")
+        XCTAssertEqual(p5.directoryCalls, 0)
+        XCTAssertEqual(p5.baikeCalls, 0)
+        XCTAssertEqual(p5.sogouCalls, 0)
+        XCTAssertEqual(p5.bingCalls, 0)
+    }
+
+    func testCoverScraperParsesSogouAndBingImages() {
+        let sogouJSON = #"{"data":{"items":[{"picUrl":"https:\/\/img01.sogoucdn.com\/a\/book.jpg","thumbUrl":"\/\/img02.sogoucdn.com\/thumb.png"},{"picUrl":"https://pic.example.com/favicon.ico"}]}}"#
+        let sogou = CoverScraper.parseSogouImages(Data(sogouJSON.utf8))
+        XCTAssertEqual(sogou.first, "https://img01.sogoucdn.com/a/book.jpg")
+        XCTAssertTrue(sogou.contains("https://img02.sogoucdn.com/thumb.png"))
+        XCTAssertFalse(sogou.contains { $0.contains("favicon") })
+
+        let bingHTML = #"<a m="{"murl&quot;:&quot;https://tse1.mm.bing.net/th?id=OIP.abc&amp;pid=Api&quot;}"></a><media:content url="https://tse2.mm.bing.net/x.jpg"/>"#
+        let bing = CoverScraper.parseBingImages(Data(bingHTML.utf8))
+        XCTAssertEqual(bing.first, "https://tse1.mm.bing.net/th?id=OIP.abc&pid=Api")
+        XCTAssertTrue(bing.contains("https://tse2.mm.bing.net/x.jpg"))
+
+        let raw = [
+            "javascript:alert(1)",
+            "data:image/png;base64,xxx",
+            "ftp://x/a.jpg",
+            "https://x.com/logo.png",
+            "https://x.com/a.svg",
+            "https://x.com/b.gif",
+            "https://x.com/ok.JPG?x=1",
+            "//cdn.x.com/c.webp",
+            "https://x.com/ok.JPG?x=1"
+        ]
+        let clean = CoverScraper.sanitizeImageURLs(raw)
+        XCTAssertEqual(clean, ["https://x.com/ok.JPG?x=1", "https://cdn.x.com/c.webp"])
+        XCTAssertTrue(CoverScraper.parseSogouImages(Data()).isEmpty)
+        XCTAssertTrue(CoverScraper.parseBingImages(Data("not html".utf8)).isEmpty)
+        XCTAssertTrue(CoverScraper.isValidCoverURL("file:///tmp/a.img"))
+        XCTAssertFalse(CoverScraper.isValidRemoteURL("file:///tmp/a.img"))
+    }
+
+    func testLibraryMigrationFromMetaSkipsFailedAndMapsCoverSource() {
+        let sources = [Source(id: "s1", type: .webdav, name: "源1")]
+        var m1 = AlbumMeta(srcId: "s1", srcName: "源1", id: "d1", path: "音书/书1", name: "书1")
+        m1.title = "书1标题"
+        m1.author = "作者1"
+        m1.cover = "http://x/c.jpg"
+        m1.coverFrom = "folder"
+        m1.at = 1000
+        var m2 = AlbumMeta(srcId: "s1", srcName: "源1", id: "d2", path: "音书/书2", name: "书2")
+        m2.title = "书2标题"
+        m2.cover = "http://x/c2.jpg"
+        m2.at = 2000
+        var m3 = AlbumMeta(srcId: "s1", srcName: "源1", id: "d3", path: "音书/书3", name: "书3")
+        m3.failed = true
+        m3.at = 3000
+        var m4 = AlbumMeta(srcId: "s-gone", srcName: "旧源", id: "d4", path: "", name: "书4")
+        m4.at = 4000
+        var m5 = AlbumMeta(srcId: "s1", srcName: "源1", id: "d5", path: "", name: "书5")
+        m5.at = 500
+        let meta = ["s1|d1": m1, "s1|d2": m2, "s1|d3": m3, "s-gone|d4": m4, "s1|d5": m5]
+        let books = LibraryMigration.booksFromMeta(meta, sources: sources, now: 9999)
+        XCTAssertEqual(books.count, 3)
+        let b1 = books.first { $0.id == "s1|d1" }
+        XCTAssertEqual(b1?.title, "书1标题")
+        XCTAssertEqual(b1?.author, "作者1")
+        XCTAssertEqual(b1?.coverSource, .directory)
+        XCTAssertEqual(b1?.coverURL, "http://x/c.jpg")
+        XCTAssertEqual(b1?.rootId, "")
+        XCTAssertEqual(b1?.scrapedAt, 1000)
+        XCTAssertEqual(books.first { $0.id == "s1|d2" }?.coverSource, .baike)
+        XCTAssertEqual(books.first { $0.id == "s1|d5" }?.coverSource, .vector)
+        XCTAssertNil(books.first { $0.id == "s1|d3" })
+        XCTAssertNil(books.first { $0.id == "s-gone|d4" })
+        XCTAssertEqual(books.map { $0.id }, ["s1|d2", "s1|d1", "s1|d5"])
+
+        XCTAssertEqual(Book.makeId(sourceId: "s1", dirId: "d1"), AlbumMeta.key(srcId: "s1", id: "d1"))
+        XCTAssertEqual(LibraryRoot.normalizedDirId(""), "")
+        XCTAssertEqual(LibraryRoot.normalizedDirId("0"), "")
+        XCTAssertEqual(LibraryRoot.normalizedDirId("/"), "")
+        XCTAssertEqual(LibraryRoot.makeId(sourceId: "s1", dirId: "/"), LibraryRoot.makeId(sourceId: "s1", dirId: ""))
+    }
+
+    func testLibraryPersistenceRoundTrip() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ts-lib-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PersistenceStore(root: root)
+        let lr = LibraryRoot(id: "lr-1", sourceId: "s1", dirId: "", dirPath: "", displayName: "书库", maxDepth: 4, lastScannedAt: 123)
+        let book = Book(
+            sourceId: "s1", rootId: "lr-1", dirId: "d1", dirPath: "音书/书1", folderName: "书1",
+            title: "书1", author: "作者", coverURL: "http://x/c.jpg", coverSource: .baike,
+            coverItemId: "img1", trackCount: 3, totalSize: 900, discoveredAt: 1, scrapedAt: 2, coverLocked: true
+        )
+        XCTAssertTrue(store.save([lr], to: PersistenceStore.Name.libraryRoots))
+        XCTAssertTrue(store.save([book], to: PersistenceStore.Name.books))
+        XCTAssertTrue(store.exists(PersistenceStore.Name.libraryRoots))
+        XCTAssertEqual(store.load([LibraryRoot].self, from: PersistenceStore.Name.libraryRoots)?.first?.displayName, "书库")
+        let loaded = store.load([Book].self, from: PersistenceStore.Name.books)?.first
+        XCTAssertEqual(loaded?.id, "s1|d1")
+        XCTAssertEqual(loaded?.coverSource, .baike)
+        XCTAssertEqual(loaded?.coverLocked, true)
+        XCTAssertEqual(loaded?.trackCount, 3)
+    }
+
 }

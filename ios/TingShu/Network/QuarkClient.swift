@@ -46,6 +46,8 @@ final class QuarkClient {
     }
 
     private let session: URLSession
+    /// 阶段 A：直链探活专用会话（无 Cookie 托管 + 302 保头），不复用 API 的 JSON 会话。
+    private let probeSession: URLSession
     private let probeLock = NSLock()
     private var lastProbeAt: [String: Date] = [:]
     private let cacheLock = NSLock()
@@ -53,6 +55,12 @@ final class QuarkClient {
 
     init(session: URLSession = .shared) {
         self.session = session
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        self.probeSession = URLSession(configuration: config, delegate: HTTPRedirectDelegate.shared, delegateQueue: nil)
     }
 
     // MARK: - 请求构造
@@ -151,15 +159,21 @@ final class QuarkClient {
         cacheLock.unlock()
     }
 
-    func resolve(fid: String, cookie: String) async throws -> QuarkResolved {
-        let cookieTag = String(MD5.hex(cookie).prefix(8))
+    private func lookupResolvedCache(fid: String, cookieTag: String) -> QuarkResolved? {
         cacheLock.lock()
+        defer { cacheLock.unlock() }
         if let cached = resolveCache[fid], cached.cookieTag == cookieTag,
            Date().timeIntervalSince(cached.at) < Self.resolveCacheTTL {
-            cacheLock.unlock()
             return cached.resolved
         }
-        cacheLock.unlock()
+        return nil
+    }
+
+    func resolve(fid: String, cookie: String) async throws -> QuarkResolved {
+        let cookieTag = String(MD5.hex(cookie).prefix(8))
+        if let cached = lookupResolvedCache(fid: fid, cookieTag: cookieTag) {
+            return cached
+        }
 
         let body: [String: Any] = ["fids": [fid]]
         var lastError: QuarkError = .network("无法连接")
@@ -224,30 +238,79 @@ final class QuarkClient {
         probeLock.unlock()
     }
 
-    /// 直链探活：`Range: bytes=0-1`，按 Cookie 指纹 5 分钟节流一次（直链每次签名不同，不能按 URL 节流）。
-    /// 仅 200/206 写时间戳；401/403 → Cookie 失效并清零；网络抖动不写时间戳也不阻断播放。
-    private func probeIfNeeded(cookieTag: String, urlString: String, headers: [String: String]) async throws {
+    private func shouldProbe(_ cookieTag: String) -> Bool {
         probeLock.lock()
-        let last = lastProbeAt[cookieTag]
-        probeLock.unlock()
-        if let last, Date().timeIntervalSince(last) < Self.probeInterval {
-            return
+        defer { probeLock.unlock() }
+        if let last = lastProbeAt[cookieTag], Date().timeIntervalSince(last) < Self.probeInterval {
+            return false
         }
+        return true
+    }
+
+    /// 探活判定（纯逻辑，可单测）：401/403 → Cookie 失效；200/206 但非音频（如 200+JSON 失效体）→ notAudio。
+    enum ProbeVerdict: Equatable {
+        case ok
+        case invalidCookie
+        case notAudio
+        case failed(Int)
+    }
+
+    static func probeVerdict(status: Int, contentType: String?, head: Data) -> ProbeVerdict {
+        if status == 401 || status == 403 { return .invalidCookie }
+        guard status == 200 || status == 206 else { return .failed(status) }
+        guard AudioResponsePolicy.isAcceptableContentType(contentType) else { return .notAudio }
+        // 阶段 A：<4 字节无法判定容器（CDN 截断的探针响应），放行交给播放期缓存泵校验，
+        // 避免把正常音频误判成非音频。
+        if head.count >= 4 && !AudioMagic.isLikelyAudio(head) { return .notAudio }
+        return .ok
+    }
+
+    /// 直链探活：`Range: bytes=0-63`（≥4 字节才够魔数判定），按 Cookie 指纹 5 分钟节流一次（直链每次签名不同，不按 URL 节流）。
+    /// 仅 200/206 且载荷是音频写时间戳；401/403 → Cookie 失效并清零；网络抖动不写时间戳也不阻断播放。
+    /// 阶段 A：最多读 64 字节（防上游忽略 Range 回 200 整文件读入内存）+ 拒收 200+JSON 失效体。
+    private func probeIfNeeded(cookieTag: String, urlString: String, headers: [String: String]) async throws {
+        if !shouldProbe(cookieTag) { return }
         guard let url = URL(string: urlString) else { throw QuarkError.network("下载地址无效") }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 4
-        request.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        request.setValue("bytes=0-63", forHTTPHeaderField: "Range")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         do {
-            let (_, response) = try await session.data(for: request)
+            var status = 0
+            var ctype: String?
+            var head = Data()
+#if canImport(Darwin)
+            let (bytes, response) = try await probeSession.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { return }
-            if http.statusCode == 401 || http.statusCode == 403 {
+            status = http.statusCode
+            ctype = http.value(forHTTPHeaderField: "Content-Type")
+            if status == 200 || status == 206 {
+                for try await byte in bytes {
+                    head.append(byte)
+                    if head.count >= 64 { break }
+                }
+            }
+            bytes.task.cancel()
+#else
+            // Linux（单测/编译环境）无 URLSession.bytes(for:)
+            let (data, response) = try await probeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return }
+            status = http.statusCode
+            ctype = http.value(forHTTPHeaderField: "Content-Type")
+            head = Data(data.prefix(64))
+#endif
+            switch Self.probeVerdict(status: status, contentType: ctype, head: head) {
+            case .ok:
+                recordProbe(cookieTag)
+            case .invalidCookie:
                 clearProbe(cookieTag)
                 throw QuarkError.invalidCookie
-            }
-            if http.statusCode == 200 || http.statusCode == 206 {
-                recordProbe(cookieTag)
+            case .notAudio:
+                clearProbe(cookieTag)
+                throw QuarkError.http("直链返回非音频内容")
+            case .failed:
+                break
             }
         } catch let error as QuarkError {
             throw error

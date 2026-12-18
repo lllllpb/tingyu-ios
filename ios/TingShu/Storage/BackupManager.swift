@@ -10,6 +10,8 @@ struct ImportSummary: Codable, Hashable {
     var progressEntries: Int = 0
     var bookmarks: Int = 0
     var settingsImported: Bool = false
+    var libraryRoots: Int = 0
+    var books: Int = 0
 }
 
 /// 一键备份/恢复载荷：解决自签换证书、重装、容器被清空导致的数据丢失。
@@ -29,6 +31,9 @@ struct BackupPayload: Codable {
     var meta: [String: AlbumMeta]
     var queue: QueueSnapshot?
     var bookmarks: [Bookmark]
+    // 阶段 B：书库绑定与书架（可选，兼容阶段 A 旧备份）
+    var libraryRoots: [LibraryRoot]?
+    var books: [Book]?
 }
 
 enum BackupError: LocalizedError {

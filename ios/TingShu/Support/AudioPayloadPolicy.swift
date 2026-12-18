@@ -1,0 +1,94 @@
+import Foundation
+
+/// 音频容器魔数识别（防毒化缓存）：用于拒收 HTTP 200 的 JSON/HTML 错误体，
+/// 以及冷启动自检已有 `.dat` 缓存是否其实是坏体。
+enum AudioMagic {
+    enum Container: String, Equatable {
+        case mp3, aac, mp4, flac, ogg, wav, aiff, ape, mkv
+    }
+
+    /// 前 16 字节足以判定全部受支持容器；不足 4 字节或无法识别返回 nil。
+    static func sniff(_ data: Data) -> Container? {
+        let bytes = [UInt8](data.prefix(16))
+        guard bytes.count >= 4 else { return nil }
+        if bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 { return .mp3 } // "ID3"
+        if bytes[0] == 0x66, bytes[1] == 0x4C, bytes[2] == 0x61, bytes[3] == 0x43 { return .flac }
+        if bytes[0] == 0x4F, bytes[1] == 0x67, bytes[2] == 0x67, bytes[3] == 0x53 { return .ogg } // "OggS"
+        if bytes[0] == 0x46, bytes[1] == 0x4F, bytes[2] == 0x52, bytes[3] == 0x4D { return .aiff } // "FORM"
+        if bytes[0] == 0x1A, bytes[1] == 0x45, bytes[2] == 0xDF, bytes[3] == 0xA3 { return .mkv } // EBML 0x1A45DFA3
+        if bytes[0] == 0x4D, bytes[1] == 0x41, bytes[2] == 0x43, bytes[3] == 0x20 { return .ape } // "MAC "
+        if bytes.count >= 12 {
+            // "RIFF" .... "WAVE"
+            if bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+               bytes[8] == 0x57, bytes[9] == 0x41, bytes[10] == 0x56, bytes[11] == 0x45 { return .wav }
+            // .... "ftyp"（m4a/m4b/mp4）
+            if bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70 { return .mp4 }
+        }
+        // MPEG 帧同步：11 位 1；layer bits == 00 为 ADTS AAC，否则 MP3 帧
+        if bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 {
+            let layer = (bytes[1] >> 1) & 0x03
+            return layer == 0 ? .aac : .mp3
+        }
+        return nil
+    }
+
+    static func isLikelyAudio(_ data: Data) -> Bool {
+        sniff(data) != nil
+    }
+
+    /// 冷启动自检磁盘缓存文件头。
+    static func fileLooksLikeAudio(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 64)) ?? Data()
+        return isLikelyAudio(head)
+    }
+}
+
+/// 响应头 / 重定向的纯策略（可单测）。
+enum AudioResponsePolicy {
+
+    /// 拒收明显不属于音频的 Content-Type（text/*、json、xml 等）；空值放行，交给魔数判定。
+    static func isAcceptableContentType(_ raw: String?) -> Bool {
+        guard let raw else { return true }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let type = (trimmed.split(separator: ";").first.map(String.init) ?? trimmed)
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        if type.hasPrefix("text/") { return false }
+        if type.hasPrefix("image/") || type.hasPrefix("video/") || type.hasPrefix("font/") { return false }
+        if type.contains("json") || type.contains("xml") || type.contains("javascript") || type.contains("html") {
+            return false
+        }
+        return true
+    }
+
+    /// 206 `Content-Range` 起点是否与本次请求起点不一致（无头/无起点/`*` 不判错）。
+    static func contentRangeStartMismatch(contentRange: String?, expectedStart: Int64) -> Bool {
+        guard let contentRange,
+              let parsed = HTTPRangeParser.parseContentRange(contentRange),
+              parsed.start >= 0 else { return false }
+        return parsed.start != expectedStart
+    }
+
+    static func shouldReresolve(status: Int) -> Bool {
+        status == 401 || status == 403 || status == 404
+    }
+
+    /// 302 跨跳保头：Cookie / Referer / User-Agent 始终保留；Authorization 仅同 host 保留。
+    static func redirectHeaders(from original: [String: String], fromHost: String?, toHost: String?) -> [String: String] {
+        var out: [String: String] = [:]
+        let crossHost: Bool = {
+            guard let from = fromHost?.lowercased(), let to = toHost?.lowercased() else { return false }
+            return from != to
+        }()
+        for (k, v) in original {
+            let lower = k.lowercased()
+            if lower == "host" || lower == "content-length" { continue }
+            if lower == "authorization" && crossHost { continue }
+            out[k] = v
+        }
+        return out
+    }
+}

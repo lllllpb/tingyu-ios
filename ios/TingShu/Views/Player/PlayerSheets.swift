@@ -937,7 +937,7 @@ struct BackupSheet: View {
 
                     if let pending {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("已读取备份：来源 \(pending.sources.count) · 进度 \(pending.pos.count) · 书签 \(pending.bookmarks.count)")
+                            Text("已读取备份：来源 \(pending.sources.count) · 进度 \(pending.pos.count) · 书签 \(pending.bookmarks.count) · 书库 \(pending.libraryRoots?.count ?? 0) · 书 \(pending.books?.count ?? 0)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(p.text2)
                             HStack(spacing: 10) {
@@ -1047,7 +1047,7 @@ struct CacheSheet: View {
     var body: some View {
         let p = Theme.palette(scheme)
         VStack(spacing: 0) {
-            PlaybackSheetHeader(title: "缓存管理", subtitle: "音频 24 个 · 封面 24 张（LRU）", palette: p) { dismiss() }
+            PlaybackSheetHeader(title: "缓存管理", subtitle: "音频 24 个 · 封面 200 张（LRU）", palette: p) { dismiss() }
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     statBox("音频缓存", TSFormat.bytes(sizes.audio), p)

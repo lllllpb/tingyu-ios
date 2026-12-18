@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-struct ScrapeResult: Codable, Hashable {
+struct ScrapeResult: Codable, Hashable, Sendable {
     var title: String
     var author: String
     var desc: String
@@ -11,14 +11,23 @@ struct ScrapeResult: Codable, Hashable {
     var url: String
 }
 
+/// 百科命中结果（带命中的候选查询词），供书库封面链回填 title/author/desc。
+struct BaikeHit: Equatable, Sendable {
+    var result: ScrapeResult
+    var query: String
+}
+
 /// 百度百科刮削（`BaikeLemmaCardApi`），失败即返回 nil，由调用方用原名兜底。
-final class BaikeScraper {
+final class BaikeScraper: @unchecked Sendable {
     static let endpoint = "https://baike.baidu.com/api/openapi/BaikeLemmaCardApi"
 
     private let session: URLSession
+    /// 单次 scrape 请求超时（封面链传 8s；默认保持原 15s 行为）。
+    let timeout: TimeInterval
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, timeout: TimeInterval = 15) {
         self.session = session
+        self.timeout = timeout
     }
 
     func url(for query: String) -> URL? {
@@ -33,24 +42,27 @@ final class BaikeScraper {
         return comp?.url
     }
 
-    func scrape(query: String) async throws -> ScrapeResult? {
+    func scrape(query: String, timeout: TimeInterval? = nil) async throws -> ScrapeResult? {
         guard let url = url(for: query) else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = max(1, timeout ?? self.timeout)
         request.setValue(TingShuHTTP.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://baike.baidu.com/", forHTTPHeaderField: "Referer")
         let (data, _) = try await session.data(for: request)
         return Self.parse(data)
     }
 
-    /// 依次用候选名尝试（间隔 260ms），全部失败返回 nil。
-    func scrapeWithCandidates(_ candidates: [String]) async -> (result: ScrapeResult, query: String)? {
+    /// 依次用候选名尝试（间隔 260ms），整体不超过 `timeout`；全部失败返回 nil。
+    func scrapeWithCandidates(_ candidates: [String]) async -> BaikeHit? {
+        let deadline = Date().addingTimeInterval(timeout)
         for (index, query) in candidates.enumerated() {
             if index > 0 {
                 try? await Task.sleep(nanoseconds: 260_000_000)
             }
-            if let result = try? await scrape(query: query), result.title.count > 0 {
-                return (result, query)
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0.3 { break }
+            if let result = try? await scrape(query: query, timeout: min(timeout, remaining)), result.title.count > 0 {
+                return BaikeHit(result: result, query: query)
             }
         }
         return nil

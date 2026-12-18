@@ -92,6 +92,7 @@ struct BrowseView: View {
             }
             .frame(maxWidth: .infinity)
             .multilineTextAlignment(.center)
+            iconButton("folder.badge.plus", p, "设为书库目录") { bindAsLibraryRoot() }
             iconButton("sparkles", p, "批量刮削") { openScrape() }
             iconButton("play.fill", p, "播放全部") { playAll() }
         }
@@ -423,6 +424,27 @@ struct BrowseView: View {
         withAnimation(.easeInOut(duration: 0.25)) {
             proxy.scrollTo(rowId(match), anchor: .center)
         }
+    }
+
+    /// 将当前目录绑定为书库根并立即扫描 + 自动刮削。
+    private func bindAsLibraryRoot() {
+        guard let src = source else {
+            env.toasts.show("这个来源已被删除")
+            return
+        }
+        let rawId = currentCrumb.id
+        let normalized = MediaResolver.normalizeDirId(rawId, sourceId: src.id)
+        let cleanDirId = LibraryRoot.normalizedDirId(normalized)
+        let isRootLevel = rawId.isEmpty || rawId == src.id || cleanDirId.isEmpty
+        let displayName = isRootLevel ? src.name : currentName
+        let root = store.bindLibraryRoot(
+            sourceId: src.id,
+            dirId: cleanDirId,
+            dirPath: currentCrumb.path,
+            displayName: displayName
+        )
+        env.library.scan(root: root)
+        env.toasts.show("已设为书库目录「\(root.displayName)」，开始扫描并自动刮削…")
     }
 
     private func openScrape() {

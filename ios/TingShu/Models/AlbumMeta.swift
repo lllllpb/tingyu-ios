@@ -84,7 +84,7 @@ enum ScrapeNaming {
     /// 从文件夹名猜书名 / 作者 / 演播者（app.js:302-320）。
     static func parseName(_ name: String) -> ParsedName {
         let raw = stripExtension(name)
-        var parts = split("[丨|｜]+|_+", raw)
+        let parts = split("[丨|｜]+|_+", raw)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
@@ -159,5 +159,53 @@ enum ScrapeNaming {
         add(head(stripTag(raw)))
         add(segs[0])
         return Array(out.prefix(4))
+    }
+
+    // MARK: - 阶段 B：书名清洗（书库扫描 / 封面链用）
+
+    private static let bracketPairPattern = "[【\\[（(][^】\\]）)]{0,40}[】\\]）)]"
+    private static let bracketNoisePattern = "(完结|畅听|精校|精修|完整版?|无删减|全本|全集|免费|有声书|有声剧|多人有声剧|广播剧|播讲|演播|主讲|主播|朗读|配音|听书|第?[0-9一二三四五六七八九十]+季|\\d+\\s*[-~—–至]\\s*\\d+\\s*[集回章话]|全?\\s*\\d+\\s*[集回章话]|(?:mp3|m4a|m4b|flac|aac|wav|ape|ogg|opus|wma|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK]))"
+
+    /// 剥离方括号/书名号标签、集数范围与音质格式尾缀，得到干净书名。
+    /// 与 `parseName` / `nameCandidates` 相互独立，不改变它们的既有输出。
+    static func cleanBookTitle(_ raw: String) -> String {
+        var text = stripExtension(raw)
+        // 书名号：只去符号，保留内容
+        text = replace("[《》〈〉]", "", text)
+        // 方括号 / 圆括号：内容命中噪音标签则整段去掉，否则只去括号保留内容
+        if let re = regex(bracketPairPattern), let noiseRe = regex(bracketNoisePattern) {
+            let ns = text as NSString
+            let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let token = ns.substring(with: match.range)
+                guard token.count >= 2 else { continue }
+                let inner = String(token.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                let innerNS = inner as NSString
+                let noise = inner.isEmpty || noiseRe.firstMatch(in: inner, range: NSRange(location: 0, length: innerNS.length)) != nil
+                let replacement = noise ? " " : " " + inner + " "
+                text = (text as NSString).replacingCharacters(in: match.range, with: replacement)
+            }
+        }
+        // 集数范围 / 全N回 / 更新至N集 / N集
+        text = replace("第?\\s*\\d+\\s*[-~—–至]\\s*\\d+\\s*[集回章话]", " ", text)
+        text = replace("(?:全|共)\\s*\\d+\\s*[集回章话]", " ", text)
+        text = replace("更新至\\s*\\d+\\s*[集回章话]", " ", text)
+        text = replace("\\d+\\s*[集回章话]", " ", text)
+        // 音质 / 格式尾缀（独立 token，避免误伤书名里的字母）
+        text = replace("(?<![A-Za-z0-9])(?:mp3|m4a|m4b|flac|aac|wav|ape|ogg|opus|wma|无损|高音质|高品质|hq|sq|\\d{2,3}\\s*[kK])(?![A-Za-z0-9])", " ", text)
+        // 既有噪音词与季号
+        text = replace(tokenPattern, " ", text)
+        text = replace(seasonPattern, " ", text)
+        text = collapseSpaces(text)
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_|｜丨·•,，、:：~"))
+        text = text.trimmingCharacters(in: trimSet)
+        text = collapseSpaces(text)
+        if text.count > 40 {
+            text = String(text.prefix(40)).trimmingCharacters(in: trimSet)
+        }
+        if text.isEmpty {
+            text = stripExtension(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
     }
 }

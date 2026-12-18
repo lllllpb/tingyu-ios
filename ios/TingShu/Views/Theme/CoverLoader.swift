@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import ImageIO
 
-/// 封面加载器：内存缓存 + 磁盘缓存（`Caches/TingShu/covers/<md5(url)[:16]>.img`，24 张 LRU）
+/// 封面加载器：内存缓存 + 磁盘缓存（`Caches/TingShu/covers/<md5(url)[:16]>.img`，200 张 LRU）
 /// + 640px 降采样。网络失败/离线时返回 nil，视图自动回退矢量书封。
 @MainActor
 final class CoverLoader: ObservableObject {

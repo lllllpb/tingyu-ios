@@ -42,6 +42,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private var pauseStartedAt: Date?
     private var playGeneration = 0
     private var lastErrorAt: Date = .distantPast
+    private var lastErrorGeneration: Int = -1
     private var lastProgressWrite: Date = .distantPast
     private var speed: Float = 1
     private var sleepFadeActive = false
@@ -217,6 +218,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         retryTask?.cancel()
         retryTask = nil
         retryState = RetryState()
+        lastErrorAt = .distantPast
         playGeneration += 1
         let generation = playGeneration
 
@@ -307,12 +309,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
         } catch {
             guard generation == playGeneration else { return }
             let message = error.localizedDescription
-            isBuffering = false
-            state.err = message
-            lastErrorMessage = message
             state.prep = false
             log.append("resolve 失败: \(message)")
-            onEvent?("error", ["msg": message])
+            // 阶段 A：解析失败同样进入重试阶梯（不能只写 UI 状态后卡死）
+            handleFailure(message, generation: generation)
         }
     }
 
@@ -397,6 +397,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
         b.onError = { [weak self] message in
             Task { @MainActor in self?.handleError(message, token: token, generation: generation) }
         }
+        b.onDiagnostic = { [weak self] message in
+            Task { @MainActor in self?.log.append("diag \(message)") }
+        }
         b.onTimeUpdate = { [weak self] pos, dur in
             Task { @MainActor in self?.handleTimeUpdate(pos: pos, dur: dur, token: token) }
         }
@@ -469,16 +472,29 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private func handleError(_ message: String, token: UUID, generation: Int) {
         guard token == backendToken else { return }
+        handleFailure(message, generation: generation)
+    }
+
+    /// 阶段 A：统一失败入口，不依赖 backendToken（解析失败时可能还没有后端句柄）；
+    /// 同代去抖 + 进入重试阶梯由这里统一处理。
+    private func handleFailure(_ message: String, generation: Int) {
         guard generation == playGeneration else { return }
         let now = Date()
-        if now.timeIntervalSince(lastErrorAt) < 4 {
+        if RetryPolicy.shouldDebounceError(
+            lastErrorAt: lastErrorAt,
+            lastErrorGeneration: lastErrorGeneration,
+            generation: generation,
+            now: now
+        ) {
             log.append("错误去抖忽略: \(message)")
             return
         }
         lastErrorAt = now
+        lastErrorGeneration = generation
         state.err = message
         lastErrorMessage = message
         isBuffering = false
+        state.prep = false
         log.append("播放错误: \(message)")
         onEvent?("error", ["msg": message])
 
@@ -494,6 +510,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     private func applyRetryDecision(_ decision: RetryDecision, isLocal: Bool) {
+        log.append("retry(decision=\(decision.logName) attempts=\(retryState.attempts))")
         switch decision {
         case .observe:
             return
@@ -502,12 +519,11 @@ final class AudioPlayerController: NSObject, ObservableObject {
             replay()
         case .reresolve:
             log.append("重试：重新解析地址 (attempts=\(retryState.attempts))")
+            clearBrokenCacheAndSession()
             restartFromResolve()
         case .useProxy:
             log.append("重试：重新解析并走本地代理 (attempts=\(retryState.attempts))")
-            if let item = currentItem {
-                proxy.resetSession(title: item.name, sub: folderName)
-            }
+            clearBrokenCacheAndSession()
             restartFromResolve()
         case .giveUp:
             let message = isLocal ? "这一集一直播不了，换一集或稍后再试" : "这一集一直播不了（已重试 \(retryState.attempts) 次）"
@@ -576,7 +592,19 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func replay() {
-        guard let backend else { return }
+        guard let backend else {
+            // 解析阶段失败、尚未建出 backend：replay 等价于重新解析起播，避免重试阶梯空转
+            restartFromResolve()
+            return
+        }
+        // 阶段 A：已 failed 的 AVPlayerItem 不会再触发 status/error 回调，原地 seek/play 永远无效；
+        // 必须重建 AVPlayerItem（重走 resolve + load），否则重试阶梯会卡死在第一级。
+        if backend.hasFailed {
+            log.append("retry.replay failed item → 重建 AVPlayerItem")
+            clearBrokenCacheAndSession()
+            restartFromResolve()
+            return
+        }
         let pos = state.pos
         backend.seek(to: pos)
         backend.play()
@@ -586,10 +614,23 @@ final class AudioPlayerController: NSObject, ObservableObject {
         updateNowPlaying()
     }
 
+    /// 阶段 A：重解析 / 重建 item 前清掉坏 `.dat`/`.size` 与死缓存会话，避免继续命中坏缓存。
+    private func clearBrokenCacheAndSession() {
+        guard let item = currentItem else { return }
+        let key = AudioCacheManager.cacheKey(title: item.name, sub: folderName)
+        cache.removeAudioCache(key: key)
+        proxy.resetSession(title: item.name, sub: folderName)
+        log.append("清理坏缓存与会话 key=\(key.prefix(8))")
+    }
+
     private func restartFromResolve() {
         guard let item = currentItem, let source = currentSource else { return }
         // 重试必须绕过 8 分钟解析缓存，拿新直链
         if source.type == .quark { resolver.quark.invalidate(fid: item.id) }
+        retryTask?.cancel()
+        retryTask = nil
+        // 阶段 A：新一代播放重置去抖窗口，否则新 item 在 4s 内快速失败会被吞掉、阶梯停在第一级
+        lastErrorAt = .distantPast
         let pos = state.pos
         playGeneration += 1
         let generation = playGeneration
@@ -649,6 +690,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func stop() {
+        retryTask?.cancel()
+        retryTask = nil
+        playGeneration += 1
+        lastErrorAt = .distantPast
         backend?.stop()
         backend = nil
         endLocalAccess()

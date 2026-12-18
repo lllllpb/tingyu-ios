@@ -15,39 +15,43 @@ fileprivate struct ContinueInfo {
     var idx: Int
 }
 
-/// 首页：LISTENING ROOM 眉题 + 继续收听 Hero + 我的书架 + 我的来源。
+/// Tab 1「书架」：默认首屏。顶部标题 + 书籍数 + 搜索 + 刷新书库 + 主题切换；
+/// 保留继续收听 Hero；主区域 3 列 LazyVGrid 一书一封（长按改名重刮/重新刮削/查看目录/移出书架）。
 @MainActor
 struct HomeView: View {
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var player: AudioPlayerController
     @EnvironmentObject private var router: AppRouter
+    @EnvironmentObject private var library: LibraryService
     @Environment(\.colorScheme) private var scheme
     @AppStorage("ts_theme") private var themeMode: String = "auto"
 
-    @State private var showAddSource = false
-    @State private var editSource: Source?
+    @State private var search: String = ""
     @State private var resumeBusy = false
-    @State private var rescrapeTarget: AlbumMeta?
+    @State private var rescrapeTarget: Book?
     @State private var rescrapeQuery: String = ""
     @State private var showRescrapeAlert = false
 
     var body: some View {
         let p = Theme.palette(scheme)
+        let books = visibleBooks
         ZStack {
             p.bg.ignoresSafeArea()
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 18) {
                     header(p)
-                    intro(p)
+                    searchBar(p)
+                    if library.scanning || library.scraping {
+                        progressCard(p)
+                    }
                     if let info = continueInfo {
                         ContinueHero(info: info, palette: p, busy: resumeBusy) {
                             resume(info)
                         }
                     }
-                    bookshelfSection(p)
-                    sourcesSection(p)
-                    Text("支持夸克网盘与 WebDAV · 音频直连播放")
+                    shelfSection(p, books: books)
+                    Text("书库目录自动扫描 · 一书一封 · 夸克 / WebDAV / 本地文件夹")
                         .font(.system(size: 11.5))
                         .foregroundStyle(p.text3)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -55,35 +59,22 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
-                .padding(.bottom, 130)
+                .padding(.bottom, 180)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showAddSource) {
-            SourceEditorSheet(editing: nil) { saved in
-                router.openBrowse(BrowseSeed.root(saved))
-            }
-            .environmentObject(env)
-            .environmentObject(store)
-            .environmentObject(player)
-        }
-        .sheet(item: $editSource) { source in
-            SourceEditorSheet(editing: source) { _ in }
-                .environmentObject(env)
-                .environmentObject(store)
-                .environmentObject(player)
-        }
         .alert("改名重刮", isPresented: $showRescrapeAlert) {
             TextField("书名", text: $rescrapeQuery)
             Button("取消", role: .cancel) { rescrapeTarget = nil }
             Button("重刮") {
-                if let meta = rescrapeTarget {
-                    rescrape(meta, query: rescrapeQuery)
+                if let book = rescrapeTarget {
+                    env.library.rescrape(bookId: book.id, query: rescrapeQuery)
+                    env.toasts.show("正在按「\(rescrapeQuery)」重新刮削…")
                 }
                 rescrapeTarget = nil
             }
         } message: {
-            Text("输入要搜索的书名（默认当前书名）")
+            Text("输入要搜索的书名（默认当前书名）；手动改名后会锁定封面/书名，不被自动扫描覆盖")
         }
     }
 
@@ -96,10 +87,10 @@ struct HomeView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .tracking(1.7)
                     .foregroundStyle(p.text3)
-                Text("听书")
+                Text("书架")
                     .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(p.text)
-                Text("\(store.sources.count) 个来源 · 本地直连")
+                Text("\(store.books.count) 本书 · \(store.sources.count) 个来源")
                     .font(.system(size: 11.5))
                     .foregroundStyle(p.text3)
             }
@@ -107,8 +98,8 @@ struct HomeView: View {
             iconButton(systemName: scheme == .dark ? "sun.max" : "moon", palette: p, hint: "切换深色模式") {
                 themeMode = scheme == .dark ? "light" : "dark"
             }
-            iconButton(systemName: "plus", palette: p, hint: "添加来源") {
-                showAddSource = true
+            iconButton(systemName: "arrow.clockwise", palette: p, hint: "刷新书库") {
+                refreshLibrary()
             }
         }
         .padding(.top, 4)
@@ -127,15 +118,99 @@ struct HomeView: View {
         .accessibilityLabel(hint)
     }
 
-    private func intro(_ p: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("留一点时间，听个故事。")
-                .font(.system(size: 19, weight: .semibold))
+    private func searchBar(_ p: ThemePalette) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(p.text3)
+            TextField("搜索书名 / 作者", text: $search)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .font(.system(size: 14))
                 .foregroundStyle(p.text)
-            Text("从上次停下的那一句继续。")
-                .font(.system(size: 13))
-                .foregroundStyle(p.text2)
+            if !search.isEmpty {
+                Button {
+                    search = ""
+                } label: {
+                    Text("清除")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                }
+                .buttonStyle(.plain)
+            }
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+    }
+
+    private func refreshLibrary() {
+        if library.isBusy {
+            env.toasts.show("正在扫描 / 刮削中…")
+            return
+        }
+        if store.libraryRoots.isEmpty {
+            env.toasts.show("还没有书库目录，先去「书库」绑定一个目录")
+            router.selectedTab = 1
+            return
+        }
+        env.library.scanAll()
+    }
+
+    // MARK: - 扫描 / 刮削进度
+
+    private func progressCard(_ p: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.8)
+                Text(progressTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button("取消") {
+                    env.library.cancel()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(p.err)
+                .buttonStyle(.plain)
+            }
+            if library.scanning, let p0 = library.progress {
+                Text(p0.currentPath.isEmpty ? "准备扫描…" : p0.currentPath)
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.text3)
+                    .lineLimit(1)
+            }
+            if library.scraping && library.scrapeTotal > 0 {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(p.line).frame(height: 3)
+                        Capsule().fill(p.accent)
+                            .frame(width: geo.size.width * CGFloat(min(1, Double(library.scrapeDone) / Double(max(1, library.scrapeTotal)))), height: 3)
+                    }
+                }
+                .frame(height: 3)
+                Text("刮削 \(library.scrapeDone)/\(library.scrapeTotal) · \(library.scrapeCurrent)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.text3)
+                    .lineLimit(1)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+    }
+
+    private var progressTitle: String {
+        if library.scanning {
+            let p = library.progress
+            return "扫描中 \(p?.scannedDirs ?? 0) 个目录 · 已发现 \(p?.foundBooks ?? 0) 本"
+        }
+        if library.scraping {
+            return "正在刮削 \(library.scrapeDone)/\(library.scrapeTotal)"
+        }
+        return ""
     }
 
     // MARK: - 继续收听
@@ -143,6 +218,21 @@ struct HomeView: View {
     private func albumTitle(_ meta: AlbumMeta?, fallback: String) -> String {
         if let title = meta?.title, !title.isEmpty { return title }
         return fallback
+    }
+
+    /// 阶段 B 起标题也以 Book 为准（书架刮削后的 displayTitle 与封面同步）；无记录回退 AlbumMeta / 目录名。
+    private func continueTitle(srcId: String, dirId: String, meta: AlbumMeta?, fallback: String) -> String {
+        var candidates = [dirId]
+        let trimmed = dirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == srcId {
+            candidates.append(srcId)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: srcId, dirId: candidate)), !book.displayTitle.isEmpty {
+                return book.displayTitle
+            }
+        }
+        return albumTitle(meta, fallback: fallback)
     }
 
     private var continueInfo: ContinueInfo? {
@@ -158,8 +248,8 @@ struct HomeView: View {
                 dirPath: q.dirPath,
                 itemId: item.id,
                 itemName: item.name,
-                title: albumTitle(meta, fallback: q.folder.isEmpty ? src.name : q.folder),
-                cover: meta?.cover,
+                title: continueTitle(srcId: q.srcId, dirId: q.dirId, meta: meta, fallback: q.folder.isEmpty ? src.name : q.folder),
+                cover: continueCover(srcId: q.srcId, dirId: q.dirId),
                 t: prog?.t ?? 0,
                 d: prog?.d ?? 0,
                 items: q.items,
@@ -186,8 +276,8 @@ struct HomeView: View {
                 dirPath: r.dirPath ?? "",
                 itemId: r.id,
                 itemName: r.name,
-                title: albumTitle(meta, fallback: r.folder ?? src.name),
-                cover: meta?.cover,
+                title: continueTitle(srcId: r.srcId, dirId: dirId, meta: meta, fallback: r.folder ?? src.name),
+                cover: continueCover(srcId: r.srcId, dirId: dirId),
                 t: prog?.t ?? 0,
                 d: prog?.d ?? 0,
                 items: [],
@@ -195,6 +285,22 @@ struct HomeView: View {
             )
         }
         return nil
+    }
+
+    /// 阶段 B 起封面/刮削结果以 Book 为准；旧数据或未迁移时回退 AlbumMeta。
+    /// 根目录的 Book dirId 归一为 sourceId，因此 "0"/"/"/空 也补一次 sourceId 候选。
+    private func continueCover(srcId: String, dirId: String) -> String? {
+        var candidates = [dirId]
+        let trimmed = dirId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "0" || trimmed == "/" || trimmed == srcId {
+            candidates.append(srcId)
+        }
+        for candidate in candidates {
+            if let book = store.book(id: Book.makeId(sourceId: srcId, dirId: candidate)), !book.coverURL.isEmpty {
+                return book.coverURL
+            }
+        }
+        return store.albumMeta(srcId: srcId, folderId: dirId)?.cover
     }
 
     private func resume(_ info: ContinueInfo) {
@@ -228,30 +334,64 @@ struct HomeView: View {
 
     // MARK: - 书架
 
-    private var shelfEntries: [AlbumMeta] {
-        let ids = Set(store.sources.map { $0.id })
-        return store.meta.values
-            .filter { ids.contains($0.srcId) && !$0.name.isEmpty }
-            .sorted { $0.at > $1.at }
+    private var visibleBooks: [Book] {
+        let all = store.books.sorted { lhs, rhs in
+            let order = lhs.displayTitle.compare(rhs.displayTitle, options: [.numeric, .caseInsensitive], range: nil, locale: Locale(identifier: "zh-Hans-CN"))
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.id < rhs.id
+        }
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return all }
+        return all.filter {
+            $0.displayTitle.lowercased().contains(q)
+                || $0.author.lowercased().contains(q)
+                || $0.folderName.lowercased().contains(q)
+        }
     }
 
-    private func bookshelfSection(_ p: ThemePalette) -> some View {
-        let entries = shelfEntries
-        return VStack(alignment: .leading, spacing: 10) {
-            if !entries.isEmpty {
+    @ViewBuilder
+    private func shelfSection(_ p: ThemePalette, books: [Book]) -> some View {
+        if store.books.isEmpty {
+            emptyShelf(p)
+        } else if books.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 24))
+                    .foregroundStyle(p.text3)
+                Text("没有匹配「\(search)」的书")
+                    .font(.system(size: 13))
+                    .foregroundStyle(p.text2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 30)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
                 Text("我的书架")
                     .font(.system(size: 11, weight: .semibold))
                     .tracking(1.4)
                     .foregroundStyle(p.text3)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 14, alignment: .top)], alignment: .leading, spacing: 16) {
-                    ForEach(entries, id: \.self) { meta in
-                        AlbumCard(
-                            meta: meta,
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 12, alignment: .top),
+                        GridItem(.flexible(), spacing: 12, alignment: .top),
+                        GridItem(.flexible(), spacing: 12, alignment: .top)
+                    ],
+                    alignment: .leading,
+                    spacing: 18
+                ) {
+                    ForEach(books) { book in
+                        BookCard(
+                            book: book,
+                            subtitle: subtitle(for: book),
+                            progress: progressRatio(for: book),
                             palette: p,
-                            onOpen: { openAlbum(meta) },
-                            onPlay: { playAlbum(meta) },
-                            onRescrape: { beginRescrape(meta) },
-                            onDelete: { deleteAlbumRecord(meta) }
+                            onOpen: { openBook(book) },
+                            onRenameRescrape: { beginRescrape(book) },
+                            onRescrape: {
+                                env.library.rescrape(bookId: book.id)
+                                env.toasts.show("正在重新刮削《\(book.displayTitle)》…")
+                            },
+                            onRemove: { removeBook(book) }
                         )
                     }
                 }
@@ -259,132 +399,94 @@ struct HomeView: View {
         }
     }
 
-    private func openAlbum(_ meta: AlbumMeta) {
-        router.openBrowse(BrowseSeed(srcId: meta.srcId, dirId: meta.id, dirPath: meta.path, folder: meta.name))
+    private func emptyShelf(_ p: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "books.vertical.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(p.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("书架还是空的")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.text)
+                    Text("去「书库」添加来源，进入目录后点「设为书库目录」")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.text2)
+                }
+            }
+            Button {
+                router.selectedTab = 1
+            } label: {
+                Label("去「书库」绑定目录", systemImage: "folder.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(p.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.accent))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
     }
 
-    private func playAlbum(_ meta: AlbumMeta) {
-        guard let src = store.source(id: meta.srcId) else {
-            env.toasts.show("这个来源已被删除")
-            return
+    private func subtitle(for book: Book) -> String {
+        var parts: [String] = []
+        if !book.author.isEmpty { parts.append(book.author) }
+        if book.trackCount > 0 { parts.append("\(book.trackCount) 集") }
+        if parts.isEmpty {
+            parts.append(store.source(id: book.sourceId)?.name ?? "已迁移")
         }
-        Task {
-            do {
-                let result = try await env.resolver.listAll(source: src, dirId: meta.id)
-                let playable = MediaSorter.audioList(result.items)
-                guard !playable.isEmpty else {
-                    env.toasts.show("这个目录里没有可播放的音频")
-                    return
-                }
-                // 只列一次目录：先起播再进播放器，返回时回首页（不在后台另开浏览页重复 listAll）
-                player.startQueue(items: playable, index: 0, source: src, folder: meta.name, dirId: meta.id, dirPath: meta.path)
-                router.openPlayer()
-            } catch {
-                env.toasts.show(error.localizedDescription)
+        return parts.joined(separator: " · ")
+    }
+
+    private func sameDir(_ a: String, _ b: String, sourceId: String) -> Bool {
+        let x = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(a, sourceId: sourceId))
+        let y = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(b, sourceId: sourceId))
+        return x == y
+    }
+
+    private func progressRatio(for book: Book) -> Double {
+        if let q = store.queue, q.srcId == book.sourceId,
+           sameDir(q.dirId, book.dirId, sourceId: book.sourceId),
+           q.idx >= 0, q.idx < q.items.count {
+            let item = q.items[q.idx]
+            if let prog = store.progress(srcId: book.sourceId, itemId: item.id), prog.d > 0 {
+                return min(1, max(0, prog.t / prog.d))
             }
         }
+        if let r = store.recent.first(where: { entry in
+            guard entry.srcId == book.sourceId else { return false }
+            if let dir = entry.dirId, sameDir(dir, book.dirId, sourceId: book.sourceId) { return true }
+            return entry.folder == book.folderName || entry.folder == book.displayTitle
+        }) {
+            if let prog = store.progress(srcId: book.sourceId, itemId: r.id), prog.d > 0 {
+                return min(1, max(0, prog.t / prog.d))
+            }
+        }
+        return 0
     }
 
-    private func beginRescrape(_ meta: AlbumMeta) {
-        rescrapeTarget = meta
-        rescrapeQuery = meta.title.isEmpty ? meta.name : meta.title
+    private func openBook(_ book: Book) {
+        let dirId = book.dirId == book.sourceId ? "" : book.dirId
+        router.openBrowse(BrowseSeed(
+            srcId: book.sourceId,
+            dirId: dirId,
+            dirPath: book.dirPath,
+            folder: book.folderName.isEmpty ? book.displayTitle : book.folderName
+        ))
+    }
+
+    private func beginRescrape(_ book: Book) {
+        rescrapeTarget = book
+        rescrapeQuery = book.displayTitle
         showRescrapeAlert = true
     }
 
-    private func rescrape(_ meta: AlbumMeta, query: String) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let keyword = trimmed.isEmpty ? meta.name : trimmed
-        Task {
-            let outcome = await env.resolver.scrapeAlbum(folderName: keyword)
-            var record = store.albumMeta(srcId: meta.srcId, folderId: meta.id) ?? meta
-            let folderCover = record.coverFrom == "folder" && !record.cover.isEmpty
-            if !folderCover {
-                record.cover = outcome.cover
-                record.coverFrom = nil
-            }
-            record.title = outcome.title.isEmpty ? keyword : outcome.title
-            record.author = outcome.author
-            record.narrator = outcome.narrator
-            record.desc = outcome.desc
-            record.url = outcome.url
-            record.failed = outcome.failed
-            record.at = Date().timeIntervalSince1970 * 1000
-            store.setAlbumMeta(record, srcId: meta.srcId, folderId: meta.id)
-            if !outcome.cover.isEmpty && !folderCover {
-                env.covers.load(coverURL: outcome.cover)
-            }
-            env.toasts.show(outcome.failed ? "未找到「\(keyword)」，保留原名" : "已更新《\(record.title)》")
-        }
-    }
-
-    private func deleteAlbumRecord(_ meta: AlbumMeta) {
-        store.removeAlbumMeta(srcId: meta.srcId, folderId: meta.id)
-        env.toasts.show("已删除刮削记录（网盘文件未动）")
-    }
-
-    // MARK: - 我的来源
-
-    private func sourcesSection(_ p: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("我的来源")
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(1.4)
-                .foregroundStyle(p.text3)
-            if store.sources.isEmpty {
-                Button {
-                    showAddSource = true
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(p.accent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("添加第一个来源")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(p.text)
-                            Text("夸克网盘 Cookie / WebDAV / 本地文件夹")
-                                .font(.system(size: 12))
-                                .foregroundStyle(p.text2)
-                        }
-                        Spacer()
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(store.sources) { source in
-                        SourceRow(
-                            source: source,
-                            palette: p,
-                            onOpen: { router.openBrowse(BrowseSeed.root(source)) },
-                            onEdit: { editSource = source },
-                            onDelete: { deleteSource(source) }
-                        )
-                        if source.id != store.sources.last?.id {
-                            Divider().overlay(p.line).padding(.leading, 54)
-                        }
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-            }
-        }
-    }
-
-    private func deleteSource(_ source: Source) {
-        let isPlayingThis = player.currentSource?.id == source.id && (player.state.ready || player.state.playing || player.state.prep)
-        if source.type == .local && isPlayingThis {
-            env.toasts.show("正在播放这个本地来源，先停掉或切换到别的来源再删除")
-            return
-        }
-        if player.currentSource?.id == source.id {
-            player.stop()
-        }
-        store.removeSource(id: source.id)
-        env.toasts.show("已删除来源「\(source.name)」")
+    private func removeBook(_ book: Book) {
+        store.removeBook(id: book.id)
+        env.toasts.show("已移出书架《\(book.displayTitle)》（不改动网盘文件）")
     }
 }
 
@@ -454,37 +556,27 @@ private struct ContinueHero: View {
     }
 }
 
-// MARK: - 书架卡片
+// MARK: - 书架卡片（一书一封）
 
 @MainActor
-private struct AlbumCard: View {
-    let meta: AlbumMeta
+private struct BookCard: View {
+    let book: Book
+    let subtitle: String
+    let progress: Double
     let palette: ThemePalette
     let onOpen: () -> Void
-    let onPlay: () -> Void
+    let onRenameRescrape: () -> Void
     let onRescrape: () -> Void
-    let onDelete: () -> Void
+    let onRemove: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomTrailing) {
-                Button(action: onOpen) {
-                    BookCoverView(title: title, coverURL: meta.cover, cornerRadius: 10)
-                        .shadow(color: palette.shadowSoft, radius: 8, x: 0, y: 4)
-                }
-                .buttonStyle(.plain)
-                Button(action: onPlay) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(palette.onAccent)
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(palette.accent))
-                }
-                .buttonStyle(.plain)
-                .padding(6)
-                .accessibilityLabel("播放《\(title)》")
+            Button(action: onOpen) {
+                BookCoverView(title: book.displayTitle, coverURL: book.coverURL.isEmpty ? nil : book.coverURL, cornerRadius: 10)
+                    .shadow(color: palette.shadowSoft, radius: 8, x: 0, y: 4)
             }
-            Text(title)
+            .buttonStyle(.plain)
+            Text(book.displayTitle)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(palette.text)
                 .lineLimit(1)
@@ -492,108 +584,37 @@ private struct AlbumCard: View {
                 .font(.system(size: 11))
                 .foregroundStyle(palette.text3)
                 .lineLimit(1)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.line).frame(height: 3)
+                    Capsule().fill(palette.accent)
+                        .frame(width: geo.size.width * CGFloat(min(1, max(0, progress))), height: 3)
+                }
+            }
+            .frame(height: 3)
         }
+        .contentShape(Rectangle())
         .contextMenu {
             Button {
-                onRescrape()
+                onRenameRescrape()
             } label: {
                 Label("改名重刮", systemImage: "sparkles")
             }
+            Button {
+                onRescrape()
+            } label: {
+                Label("重新刮削", systemImage: "arrow.clockwise")
+            }
+            Button {
+                onOpen()
+            } label: {
+                Label("查看目录", systemImage: "folder")
+            }
             Button(role: .destructive) {
-                onDelete()
+                onRemove()
             } label: {
-                Label("删除记录（不动网盘文件）", systemImage: "trash")
+                Label("移出书架", systemImage: "trash")
             }
-        }
-    }
-
-    private var title: String {
-        meta.title.isEmpty ? meta.name : meta.title
-    }
-
-    private var subtitle: String {
-        if !meta.author.isEmpty && !meta.narrator.isEmpty { return "\(meta.author) · \(meta.narrator)" }
-        if !meta.author.isEmpty { return meta.author }
-        if !meta.narrator.isEmpty { return meta.narrator }
-        if meta.failed == true { return "用原名" }
-        return meta.srcName
-    }
-}
-
-// MARK: - 来源行
-
-@MainActor
-private struct SourceRow: View {
-    let source: Source
-    let palette: ThemePalette
-    let onOpen: () -> Void
-    let onEdit: () -> Void
-    let onDelete: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button(action: onOpen) {
-                HStack(spacing: 12) {
-                    Image(systemName: iconName)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 34, height: 34)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.accentTint))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(source.name)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(palette.text)
-                            .lineLimit(1)
-                        Text(detail)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(palette.text3)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Menu {
-                Button {
-                    onEdit()
-                } label: {
-                    Label("编辑来源", systemImage: "pencil")
-                }
-                Button(role: .destructive) {
-                    onDelete()
-                } label: {
-                    Label("删除来源", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.text3)
-                    .frame(width: 34, height: 40)
-                    .contentShape(Rectangle())
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    private var iconName: String {
-        switch source.type {
-        case .quark: return "cloud.fill"
-        case .webdav: return "server.rack"
-        case .local: return "folder.fill"
-        }
-    }
-
-    private var detail: String {
-        switch source.type {
-        case .quark:
-            return "夸克网盘 · Cookie \(source.cookie?.isEmpty == false ? "已配置" : "未配置")"
-        case .webdav:
-            let base = Source.normalizeWebDAVBase(source.base ?? "")
-            return base.isEmpty ? "WebDAV" : base
-        case .local:
-            return "本地文件夹 · 书签已授权"
         }
     }
 }

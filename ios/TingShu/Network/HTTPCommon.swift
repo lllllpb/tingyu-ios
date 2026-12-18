@@ -38,3 +38,27 @@ enum TingShuHTTP {
         return false
     }
 }
+
+/// 无状态重定向代理：把原始请求头（Cookie/Referer/UA 始终保留，Authorization 仅同 host）重放到 302 目标。
+/// 阶段 A：AudioCacheSession 与 LocalCacheProxy 的专用无 Cookie URLSession 共用。
+final class HTTPRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    static let shared = HTTPRedirectDelegate()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let originalURL = task.originalRequest?.url
+        let targetURL = request.url
+        let merged = AudioResponsePolicy.redirectHeaders(
+            from: task.originalRequest?.allHTTPHeaderFields ?? [:],
+            fromHost: originalURL?.host,
+            toHost: targetURL?.host
+        )
+        var next = request
+        for (k, v) in merged {
+            next.setValue(v, forHTTPHeaderField: k)
+        }
+        if (originalURL?.host ?? "").lowercased() != (targetURL?.host ?? "").lowercased() {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(next)
+    }
+}

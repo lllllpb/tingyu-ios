@@ -22,8 +22,13 @@ enum AppRoute: Hashable {
 @MainActor
 final class AppRouter: ObservableObject {
     @Published var path: [AppRoute] = []
+    /// 底部 Tab：0 = 书架，1 = 书库
+    @Published var selectedTab: Int = 0
 
     var isPlayerOnTop: Bool { path.last == .player }
+
+    func openShelfTab() { selectedTab = 0 }
+    func openLibraryTab() { selectedTab = 1 }
 
     var topBrowseSeed: BrowseSeed? {
         for route in path.reversed() {

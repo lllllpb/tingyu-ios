@@ -3,14 +3,14 @@ import Foundation
 /// 磁盘缓存管理：
 /// - 音频缓存文件 `audio/<md5(title|sub)[:16 位 hex]>.dat`（与直链 URL 无关），旁挂 `.size`；
 /// - 封面缓存 `covers/<md5(url)[:16]>.img`；
-/// - 音频与封面各自严格 24 个 LRU 上限（按 mtime 淘汰最旧）；
+/// - 音频 24 个 / 封面 200 张 LRU 上限（按 mtime 淘汰最旧；书库滚动不反复重下）；
 /// - 版本变更时清空缓存（对应 MainActivity 升级清 WebView 缓存）。
 final class AudioCacheManager {
     let root: URL
     let audioDir: URL
     let coverDir: URL
     let maxAudioFiles = 24
-    let maxCoverFiles = 24
+    let maxCoverFiles = 200
     static let versionDefaultsKey = "ts_ios_cache_version"
 
     init(root: URL) {
@@ -54,6 +54,46 @@ final class AudioCacheManager {
         try? "\(size)".data(using: .utf8)?.write(to: sizeFile(key: key), options: [.atomic])
     }
 
+    /// 阶段 A：删除某个 key 的音频缓存与 `.size`（坏缓存清理 / 重解析前）。
+    func removeAudioCache(key: String) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: audioFile(key: key))
+        try? fm.removeItem(at: sizeFile(key: key))
+    }
+
+    /// 冷启动自检单个缓存：< 1KB 或魔数不符（如被当成音频缓存的 JSON/HTML 错误体）→ 删除。
+    @discardableResult
+    func sanitizeAudioCache(key: String) -> Bool {
+        let file = audioFile(key: key)
+        guard FileManager.default.fileExists(atPath: file.path) else { return false }
+        let size = cachedAudioSize(key: key)
+        let bad: Bool
+        if size <= 0 {
+            bad = true
+        } else if size < 1024 {
+            bad = true
+        } else {
+            bad = !AudioMagic.fileLooksLikeAudio(file)
+        }
+        if bad {
+            removeAudioCache(key: key)
+        }
+        return bad
+    }
+
+    /// 启动时扫描全部 `.dat`，清掉坏缓存（解决「一次失败永久失败」）。
+    @discardableResult
+    func sanitizeCorruptAudio() -> Int {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: audioDir.path) else { return 0 }
+        var removed = 0
+        for name in names where name.hasSuffix(".dat") {
+            let key = (name as NSString).deletingPathExtension
+            if sanitizeAudioCache(key: key) { removed += 1 }
+        }
+        return removed
+    }
+
     func cachedAudioSize(key: String) -> Int64 {
         let path = audioFile(key: key).path
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
@@ -93,7 +133,7 @@ final class AudioCacheManager {
         return removed
     }
 
-    /// 封面缓存只保留最近 24 张。
+    /// 封面缓存只保留最近 200 张。
     @discardableResult
     func pruneCovers() -> Int {
         let fm = FileManager.default

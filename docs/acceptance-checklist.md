@@ -113,3 +113,42 @@
 - `Views/` 全部（Theme/Home/Browse/Player/Components）、三屏导航、播放中禁删本地源、封面下载/降采样、改名重刮输入框、播放自动补封面（`ensureCover`）、AppIcon 与局域网权限说明均已落地（见 `m1.1-m2-delivery.md` §2/§7）。
 - 剩余待验证：iOS SDK 首次 `xcodegen generate && xcodebuild`、模拟器单测与真机回归（§3）。
 - 扩展格式二期：`SFBAudioEngine` 实现 `AudioBackend` 后在 `AudioBackendFactory.make(ext:)` 切换（接口已留）。
+
+---
+
+## 6. 阶段 B（书库重构）映射与新增验收
+
+> 详见 [`docs/phase-b-delivery.md`](phase-b-delivery.md) · Linux 验证：`swift test` 52/0、`swiftc -parse` 51 文件 0 error、AppStore/BackupManager/LibraryService 类型检查 0 error
+
+### 6.1 新增模块映射
+
+| 能力 | 模块 | 单测 / 验证 |
+|---|---|---|
+| LibraryRoot / Book 模型 + meta 迁移 | `Models/LibraryModels.swift` | `testLibraryMigrationFromMetaSkipsFailedAndMapsCoverSource`、`testLibraryPersistenceRoundTrip`、`LibraryAppStoreTests.testFirstReloadMigratesMetaToBooksAndWritesFile` |
+| 书库持久化 + 级联 + 备份 | `Storage/AppStore.swift`、`PersistenceStore.swift`、`BackupManager.swift` | `LibraryAppStoreTests`（级联/去重/备份兼容旧格式） |
+| 递归叶子目录扫描 + 增量合并 | `Network/LibraryScanner.swift` | `testLibraryScannerFindsNestedLeafBooksAndIgnoresJunk`、`testLibraryScannerMaxDepthCycleAndCancellation`、`testLibraryScannerMergePreservesScrapedAndLocked` |
+| 书名清洗 | `Models/AlbumMeta.swift`（`ScrapeNaming.cleanBookTitle`） | `testCleanBookTitleStripsNoiseTags`（旧 `parseName`/`nameCandidates` 用例不变） |
+| 四级封面链 + 目录封面本地缓存 | `Network/CoverScraper.swift` | `testCoverScraperFourLevelFallbackOrder`、`testCoverScraperParsesSogouAndBingImages` |
+| 扫描 / 自动刮削编排 | `App/LibraryService.swift` | 类型检查通过；真机验证进度/取消/重刮 |
+| 双 Tab 主框架 + 书架首页 | `App/TingShuApp.swift`、`Views/Home/HomeView.swift` | 语法解析通过；待 CI / 真机 |
+| 书库管理页 + 来源管理 + 备份/诊断入口 | `Views/Library/LibraryManageView.swift` | 语法解析通过；待 CI / 真机 |
+| 设为书库目录 | `Views/Browse/BrowseView.swift` | 语法解析通过；待 CI / 真机 |
+| 封面缓存 200 | `Storage/AudioCacheManager.swift` | `maxCoverFiles == 200` |
+
+### 6.2 新增真机验收项（阶段 B）
+
+20. 底部双 Tab「书架 / 书库」，「书架」为默认首屏；迷你播放条在根页不遮挡 TabBar，进入浏览/播放页后仍悬浮。
+21. 添加来源 → 进入 `/音书/有声/我的26岁女房客` → 点「设为书库目录」→ 返回书架出现 1 本《我的26岁女房客》（封面用目录内 `cover.jpg`，集数=目录内音频数，不重复拆书）。
+22. 「刷新书库」重扫：已刮削书名/封面保留；手动「改名重刮」后 `coverLocked` 生效（再次刷新不被覆盖）；目录文件增减后集数更新、已消失目录从书架移除。
+23. 刮削失败/离线：书架仍显示清洗后书名 + 矢量书封；联网后长按「重新刮削」可补封面（baike → sogou → bing 顺序）。
+24. 长按书籍：改名重刮 / 重新刮削 / 查看目录 / 移出书架 均生效；移出书架不改动网盘文件；点书直接进章节列表并可播放。
+25. 「书库」页：单目录扫描 / 扫描全部 / 进度条 / 取消 / 删除书库目录确认；来源增改删与测活仍正常；备份导出包含书库与书架，导入旧版备份（无书库字段）不报错。
+26. 删除来源级联清掉其书库目录、书架条目与刮削记录；删除书库目录仅移除该书库下的书架条目。
+
+### 6.3 阶段 A 复审/收口补丁映射（2026-12-18）
+
+| 修复 | 位置 | 单测 / 验证 |
+|---|---|---|
+| 同代错误去抖 + 解析失败统一走 `handleFailure`（不再被上一代 4s 去抖吞掉，重试阶梯可推进） | `Audio/AudioPlayerController.swift`、`Audio/RetryPolicy.swift` | `testErrorDebounceIsPerGeneration`（跨 generation 不去抖 / 同代 4s 内去抖） |
+| `streamFallback` 已发响应头后不再重复写 502；异常断连直接 `cancel()` | `Audio/LocalCacheProxy.swift` | `testProxyWireRangePassthroughAndCloseHeader` + 语法解析；真机待验 |
+| `AudioCacheSession` 注释同步「首 64 字节」；`CoverScraper` 专用无 Cookie 重定向会话；`HomeView.continueInfo` 优先读 `Book` 封面 | `Audio/AudioCacheSession.swift`、`Network/CoverScraper.swift`、`Views/Home/HomeView.swift` | `swift test` 52/0、`swiftc -parse` 51 文件 0 error；iOS 真机待验 |

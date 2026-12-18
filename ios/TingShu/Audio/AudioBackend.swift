@@ -7,6 +7,10 @@ protocol AudioBackend: AnyObject {
     var onEnded: (() -> Void)? { get set }
     var onError: ((String) -> Void)? { get set }
     var onTimeUpdate: ((Double, Double) -> Void)? { get set }
+    /// 阶段 A：脱敏诊断信息（错误 domain/code/underlying/errorLog），仅进日志不占 UI 文案。
+    var onDiagnostic: ((String) -> Void)? { get set }
+    /// 当前 item 是否已进入失败态（`.failed` / 播放中断）；失败后必须重建 AVPlayerItem。
+    var hasFailed: Bool { get }
 
     var currentTime: Double { get }
     var duration: Double { get }
@@ -30,6 +34,8 @@ final class UnsupportedFormatBackend: AudioBackend {
     var onEnded: (() -> Void)?
     var onError: ((String) -> Void)?
     var onTimeUpdate: ((Double, Double) -> Void)?
+    var onDiagnostic: ((String) -> Void)?
+    var hasFailed: Bool { false }
 
     var currentTime: Double { 0 }
     var duration: Double { 0 }
@@ -73,6 +79,8 @@ final class AVPlayerBackend: NSObject, AudioBackend {
     var onEnded: (() -> Void)?
     var onError: ((String) -> Void)?
     var onTimeUpdate: ((Double, Double) -> Void)?
+    var onDiagnostic: ((String) -> Void)?
+    private(set) var hasFailed = false
 
     private let player = AVPlayer()
     private var timeObserver: Any?
@@ -149,6 +157,7 @@ final class AVPlayerBackend: NSObject, AudioBackend {
         pendingAutoPlay = autoPlay
         pendingSpeed = speed
         readyFired = false
+        hasFailed = false
         duration = 0
         bufferedSeconds = 0
 
@@ -165,6 +174,10 @@ final class AVPlayerBackend: NSObject, AudioBackend {
                     self.duration = d.isFinite ? d : 0
                     self.handleReady()
                 case .failed:
+                    self.hasFailed = true
+                    let diag = DiagnosticFormat.describe(item.error)
+                    let logLine = Self.errorLogSummary(item)
+                    self.onDiagnostic?("item.failed \(diag) errorLog=\(logLine)")
                     self.onError?(item.error?.localizedDescription ?? "播放失败")
                 default:
                     break
@@ -176,6 +189,8 @@ final class AVPlayerBackend: NSObject, AudioBackend {
         }
         failObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            self?.hasFailed = true
+            self?.onDiagnostic?("item.failedToPlayToEnd \(DiagnosticFormat.describe(error))")
             self?.onError?(error?.localizedDescription ?? "播放中断")
         }
         player.replaceCurrentItem(with: item)
@@ -239,6 +254,14 @@ final class AVPlayerBackend: NSObject, AudioBackend {
 
     func setVolume(_ volume: Float) {
         player.volume = max(0, min(1, volume))
+    }
+
+    /// AVPlayerItem.errorLog 末条事件摘要（statusCode / 域名 / 注释），不含敏感信息。
+    static func errorLogSummary(_ item: AVPlayerItem) -> String {
+        guard let last = item.errorLog()?.events.last else { return "none" }
+        let domain = last.errorDomain ?? "-"
+        let comment = (last.errorComment ?? "").replacingOccurrences(of: "\n", with: " ")
+        return "\(domain):\(last.errorStatusCode) \(comment)"
     }
 
     private func teardownObservers() {

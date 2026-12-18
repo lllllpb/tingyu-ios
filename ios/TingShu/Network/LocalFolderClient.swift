@@ -92,6 +92,22 @@ final class LocalFolderClient {
         return (items, refreshed)
     }
 
+    /// 读取本地图片等文件：先直读，失败再在书签根目录内做 security-scoped 读取。
+    static func readFileData(at url: URL, bookmarks: [String]) -> Data? {
+        if let direct = try? Data(contentsOf: url), !direct.isEmpty { return direct }
+        let target = url.standardizedFileURL.path
+        for base64 in bookmarks {
+            guard let resolved = resolveBookmark(base64) else { continue }
+            let root = resolved.url.standardizedFileURL.path
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            guard target == root || target.hasPrefix(prefix) else { continue }
+            let started = resolved.url.startAccessingSecurityScopedResource()
+            defer { if started { resolved.url.stopAccessingSecurityScopedResource() } }
+            if let data = try? Data(contentsOf: url), !data.isEmpty { return data }
+        }
+        return nil
+    }
+
     /// 校验书签仍可用，并返回根目录路径。
     func rootPath(bookmarkBase64: String) -> String? {
         guard let resolved = Self.resolveBookmark(bookmarkBase64) else { return nil }

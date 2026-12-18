@@ -14,6 +14,8 @@ final class PersistenceStore {
         static let meta = "meta.json"
         static let queue = "queue.json"
         static let bookmarks = "bookmarks.json"
+        static let libraryRoots = "library_roots.json"
+        static let books = "books.json"
     }
 
     init(root: URL) {

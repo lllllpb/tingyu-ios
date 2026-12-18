@@ -17,6 +17,7 @@ final class AppEnvironment: ObservableObject {
     let store: AppStore
     let backup: BackupManager
     let covers: CoverLoader
+    let library: LibraryService
     let toasts: ToastCenter
     let router: AppRouter
 
@@ -28,7 +29,7 @@ final class AppEnvironment: ObservableObject {
         let log = DiagnosticLog()
         let quark = QuarkClient()
         let resolver = MediaResolver(quark: quark)
-        let proxy = LocalCacheProxy(cache: cache, quark: quark)
+        let proxy = LocalCacheProxy(cache: cache, quark: quark, log: log)
         let sleepTimer = SleepTimerController()
         let player = AudioPlayerController(
             store: store,
@@ -40,6 +41,14 @@ final class AppEnvironment: ObservableObject {
         )
         let backup = BackupManager(store: store)
         let covers = CoverLoader(cache: cache, log: log)
+        let library = LibraryService(
+            store: store,
+            resolver: resolver,
+            covers: covers,
+            cache: cache,
+            log: log,
+            supportRoot: persistence.root
+        )
         let toasts = ToastCenter()
         let router = AppRouter()
 
@@ -53,6 +62,7 @@ final class AppEnvironment: ObservableObject {
         self.player = player
         self.backup = backup
         self.covers = covers
+        self.library = library
         covers.bookmarkProvider = { store.sources.compactMap { $0.type == .local ? $0.bookmark : nil } }
         // 播放时静默刮削得到封面 → 让 CoverLoader 下载并落盘缓存（M2.3）
         player.onCoverScraped = { [weak covers] coverURL in
@@ -62,7 +72,8 @@ final class AppEnvironment: ObservableObject {
         self.router = router
 
         cache.resetIfVersionChanged()
-        log.append("启动 \(AppInfo.versionLine)")
+        let sanitized = cache.sanitizeCorruptAudio()
+        log.append("启动 \(AppInfo.versionLine)" + (sanitized > 0 ? "（清理坏音频缓存 \(sanitized) 个）" : ""))
 
         // 播放器事件 → Toast（原版 window.onNativeEvent 的 toast 语义）
         player.onEvent = { [weak self] name, payload in

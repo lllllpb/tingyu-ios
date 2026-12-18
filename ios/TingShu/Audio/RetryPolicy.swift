@@ -14,12 +14,32 @@ enum RetryDecision: Equatable {
     case reresolve(ref: Bool)
     case useProxy(ref: Bool)
     case giveUp(errorMessage: Bool)
+
+    /// 诊断日志用的短名（不含关联值，便于 grep）。
+    var logName: String {
+        switch self {
+        case .observe: return "observe"
+        case .replay: return "replay"
+        case .reresolve: return "reresolve"
+        case .useProxy: return "useProxy"
+        case .giveUp: return "giveUp"
+        }
+    }
 }
 
 enum RetryPolicy {
     static let observeDelay: TimeInterval = 1.6
     static let maxAttempts = 6
     static let maxFastRetries = 2
+    /// 同一代播放内，错误去抖窗口（秒）。
+    static let errorDebounceWindow: TimeInterval = 4
+
+    /// 错误去抖判定：同代 4s 内的重复错误只认第一次；跨代（新一次 playIndex / 重建解析后）
+    /// 立即放行，避免新失败被上一代去抖吞掉而卡在重试阶梯第一级。
+    static func shouldDebounceError(lastErrorAt: Date, lastErrorGeneration: Int, generation: Int, now: Date) -> Bool {
+        guard lastErrorGeneration == generation else { return false }
+        return now.timeIntervalSince(lastErrorAt) < errorDebounceWindow
+    }
 
     /// 一次 error 事件后的决策（先等 1.6s 观察是否已恢复播放）。
     static func decide(state: inout RetryState, isPlaying: Bool, isLocalSource: Bool) -> RetryDecision {

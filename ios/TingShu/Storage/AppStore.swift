@@ -17,6 +17,8 @@ final class AppStore: ObservableObject {
     @Published private(set) var meta: [String: AlbumMeta] = [:]
     @Published private(set) var queue: QueueSnapshot?
     @Published private(set) var bookmarks: [Bookmark] = []
+    @Published private(set) var libraryRoots: [LibraryRoot] = []
+    @Published private(set) var books: [Book] = []
 
     init(persistence: PersistenceStore, keychain: KeychainHelper) {
         self.persistence = persistence
@@ -33,6 +35,14 @@ final class AppStore: ObservableObject {
         meta = persistence.load([String: AlbumMeta].self, from: PersistenceStore.Name.meta) ?? [:]
         queue = persistence.load(QueueSnapshot.self, from: PersistenceStore.Name.queue)
         bookmarks = persistence.load([Bookmark].self, from: PersistenceStore.Name.bookmarks) ?? []
+        libraryRoots = persistence.load([LibraryRoot].self, from: PersistenceStore.Name.libraryRoots) ?? []
+        let hadBooksFile = persistence.exists(PersistenceStore.Name.books)
+        books = persistence.load([Book].self, from: PersistenceStore.Name.books) ?? []
+        if !hadBooksFile {
+            // 首次引入书库：从已有非 failed 的 meta.json 平滑迁入初始书架
+            books = LibraryMigration.booksFromMeta(meta, sources: sources)
+            persistence.save(books, to: PersistenceStore.Name.books)
+        }
         // Cookie 双写兜底：JSON 缺字段时从 Keychain 读回
         for i in sources.indices where sources[i].type == .quark && (sources[i].cookie ?? "").isEmpty {
             if let c = keychain.quarkCookie(sourceId: sources[i].id) {
@@ -70,13 +80,17 @@ final class AppStore: ObservableObject {
         persistSources()
     }
 
-    /// 删除来源时连带清理该来源的刮削记录（app.js:565）。
+    /// 删除来源时连带清理该来源的刮削记录（app.js:565）、书库绑定与书架条目。
     func removeSource(id: String) {
         sources.removeAll { $0.id == id }
         meta = meta.filter { $0.value.srcId != id }
+        libraryRoots.removeAll { $0.sourceId == id }
+        books.removeAll { $0.sourceId == id }
         _ = keychain.remove("quark_cookie_\(id)")
         persistSources()
         persistence.save(meta, to: PersistenceStore.Name.meta)
+        persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots)
+        persistence.save(books, to: PersistenceStore.Name.books)
     }
 
     // MARK: - 进度
@@ -202,6 +216,71 @@ final class AppStore: ObservableObject {
         persistence.save(meta, to: PersistenceStore.Name.meta)
     }
 
+    // MARK: - 书库 / 书架
+
+    private func persistLibraryRoots() { persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots) }
+    private func persistBooks() { persistence.save(books, to: PersistenceStore.Name.books) }
+
+    func libraryRoot(id: String) -> LibraryRoot? { libraryRoots.first { $0.id == id } }
+    func book(id: String) -> Book? { books.first { $0.id == id } }
+
+    /// 绑定书库目录；同一来源同一目录已绑定则复用原记录（不重复创建）。
+    @discardableResult
+    func bindLibraryRoot(sourceId: String, dirId: String, dirPath: String, displayName: String, maxDepth: Int = 4) -> LibraryRoot {
+        var canonical = LibraryRoot.normalizedDirId(dirId)
+        if canonical == sourceId { canonical = "" }
+        if let idx = libraryRoots.firstIndex(where: { $0.sourceId == sourceId && LibraryRoot.normalizedDirId($0.dirId) == canonical }) {
+            libraryRoots[idx].dirPath = dirPath
+            if !displayName.isEmpty { libraryRoots[idx].displayName = displayName }
+            persistLibraryRoots()
+            return libraryRoots[idx]
+        }
+        let root = LibraryRoot(
+            id: LibraryRoot.makeId(sourceId: sourceId, dirId: canonical),
+            sourceId: sourceId,
+            dirId: canonical,
+            dirPath: dirPath,
+            displayName: displayName,
+            maxDepth: max(1, maxDepth),
+            lastScannedAt: 0
+        )
+        libraryRoots.append(root)
+        persistLibraryRoots()
+        return root
+    }
+
+    /// 删除书库目录：连带移出该书库下的书架条目（不改动网盘文件）。
+    func removeLibraryRoot(id: String) {
+        libraryRoots.removeAll { $0.id == id }
+        books.removeAll { $0.rootId == id }
+        persistLibraryRoots()
+        persistBooks()
+    }
+
+    /// 应用一次扫描结果：按 Book.id 增量合并（保留已刮削字段 / coverLocked 严格不动），更新 lastScannedAt。
+    func applyScan(rootId: String, scanned: [Book], scannedAt: Double) {
+        books = LibraryScanner.merge(scanned: scanned, existing: books, rootId: rootId)
+        if let idx = libraryRoots.firstIndex(where: { $0.id == rootId }) {
+            libraryRoots[idx].lastScannedAt = scannedAt
+        }
+        persistBooks()
+        persistLibraryRoots()
+    }
+
+    func updateBook(_ book: Book) {
+        if let idx = books.firstIndex(where: { $0.id == book.id }) {
+            books[idx] = book
+        } else {
+            books.append(book)
+        }
+        persistBooks()
+    }
+
+    func removeBook(id: String) {
+        books.removeAll { $0.id == id }
+        persistBooks()
+    }
+
     // MARK: - 队列快照
 
     func saveQueue(_ snapshot: QueueSnapshot) {
@@ -250,7 +329,9 @@ final class AppStore: ObservableObject {
             ab: ab,
             meta: meta,
             queue: queue,
-            bookmarks: bookmarks
+            bookmarks: bookmarks,
+            libraryRoots: libraryRoots,
+            books: books
         )
     }
 
@@ -268,6 +349,8 @@ final class AppStore: ObservableObject {
             queue = payload.queue
             if queue == nil { persistence.remove(PersistenceStore.Name.queue) }
             bookmarks = payload.bookmarks
+            libraryRoots = payload.libraryRoots ?? []
+            books = payload.books ?? []
         } else {
             for s in payload.sources where !sources.contains(where: { $0.id == s.id }) {
                 sources.append(s)
@@ -289,6 +372,18 @@ final class AppStore: ObservableObject {
             recent.sort { ($0.at) > ($1.at) }
             if recent.count > 20 { recent = Array(recent.prefix(20)) }
             if queue == nil { queue = payload.queue }
+            for r in payload.libraryRoots ?? [] where !libraryRoots.contains(where: { $0.id == r.id }) {
+                libraryRoots.append(r)
+            }
+            for b in payload.books ?? [] {
+                if let idx = books.firstIndex(where: { $0.id == b.id }) {
+                    if !books[idx].coverLocked && b.scrapedAt > books[idx].scrapedAt {
+                        books[idx] = b
+                    }
+                } else {
+                    books.append(b)
+                }
+            }
         }
         pos = PlaybackPolicy.pruneProgress(pos)
         for s in sources where s.type == .quark {
@@ -301,11 +396,15 @@ final class AppStore: ObservableObject {
         persistence.save(ab, to: PersistenceStore.Name.ab)
         persistence.save(meta, to: PersistenceStore.Name.meta)
         persistence.save(bookmarks, to: PersistenceStore.Name.bookmarks)
+        persistence.save(libraryRoots, to: PersistenceStore.Name.libraryRoots)
+        persistence.save(books, to: PersistenceStore.Name.books)
         if let q = queue { persistence.save(q, to: PersistenceStore.Name.queue) }
 
         summary.sources = sources.count
         summary.progressEntries = pos.count
         summary.bookmarks = bookmarks.count
+        summary.libraryRoots = libraryRoots.count
+        summary.books = books.count
         summary.settingsImported = payload.settings != PlayerSettings()
         return summary
     }
