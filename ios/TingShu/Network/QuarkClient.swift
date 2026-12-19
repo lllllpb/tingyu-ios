@@ -73,12 +73,12 @@ final class QuarkClient {
         return comp?.url
     }
 
-    private func baseRequest(url: URL, cookie: String, method: String) -> URLRequest {
+    private func baseRequest(url: URL, cookie: String, method: String, userAgent: String = TingShuHTTP.userAgent) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 20
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        req.setValue(TingShuHTTP.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue(TingShuHTTP.quarkReferer, forHTTPHeaderField: "Referer")
@@ -123,6 +123,18 @@ final class QuarkClient {
         ]
         if retry { query.append(("fetch_all_file", "1")) }
         return query
+    }
+
+    /// `/file/download` 专用 UA：仅该接口用 PC 客户端身份，列表/探活列表/封面继续用移动 UA。
+    static let downloadUserAgent = TingShuHTTP.quarkDownloadUserAgent
+
+    /// `/file/download` 返回的直链请求头（探活与代理 Range 都复用这份），UA 必须与取链 UA 一致。
+    static func downloadHeaders(cookie: String) -> [String: String] {
+        [
+            "User-Agent": downloadUserAgent,
+            "Referer": TingShuHTTP.quarkReferer,
+            "Cookie": cookie
+        ]
     }
 
     /// 空列表补拉结果合并（纯逻辑）：首次非空直接用；首次为空用补拉结果（补拉 total 无效时沿用首次）；都为空保留首次 total。
@@ -277,7 +289,7 @@ final class QuarkClient {
         var lastError: QuarkError = .network("无法连接")
         for host in Self.hosts {
             guard let url = makeURL(host: host, path: "/file/download", query: [("pr", "ucpro"), ("fr", "pc")]) else { continue }
-            var request = baseRequest(url: url, cookie: cookie, method: "POST")
+            var request = baseRequest(url: url, cookie: cookie, method: "POST", userAgent: Self.downloadUserAgent)
             request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
             do {
@@ -287,11 +299,7 @@ final class QuarkClient {
                     continue
                 }
                 let effectiveCookie = Self.mergedCookie(base: cookie, response: http)
-                let headers = [
-                    "User-Agent": TingShuHTTP.userAgent,
-                    "Referer": TingShuHTTP.quarkReferer,
-                    "Cookie": effectiveCookie
-                ]
+                let headers = Self.downloadHeaders(cookie: effectiveCookie)
                 let note = try await probeIfNeeded(cookieTag: cookieTag, urlString: downloadURL, headers: headers, lenient: lenientProbe)
                 let resolved = QuarkResolved(url: downloadURL, headers: headers)
                 storeResolvedCache(fid: fid, resolved: resolved, cookieTag: cookieTag)

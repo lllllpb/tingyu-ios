@@ -372,6 +372,22 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(QuarkParsing.isBusinessSuccess(unauthorized))
     }
 
+    func testQuarkDownloadUASeparateFromListAnd23018NotSuccess() {
+        // 移动 UA 在 ≥50MiB 文件被 23018 拦截；仅 /file/download 改用 PC 客户端 UA
+        XCTAssertTrue(TingShuHTTP.quarkDownloadUserAgent.contains("quark-cloud-drive/2.5.20"))
+        XCTAssertTrue(TingShuHTTP.userAgent.contains("Mobile"))
+        XCTAssertNotEqual(TingShuHTTP.quarkDownloadUserAgent, TingShuHTTP.userAgent)
+        XCTAssertEqual(QuarkClient.downloadUserAgent, TingShuHTTP.quarkDownloadUserAgent)
+        let headers = QuarkClient.downloadHeaders(cookie: "a=1; b=2")
+        XCTAssertEqual(headers["User-Agent"], TingShuHTTP.quarkDownloadUserAgent)
+        XCTAssertEqual(headers["Referer"], TingShuHTTP.quarkReferer)
+        XCTAssertEqual(headers["Cookie"], "a=1; b=2")
+        // 23018 响应必须判业务失败（sendChecked 抛错，不进解析缓存）
+        let body = Data("{\"status\":400,\"code\":23018,\"message\":\"download file size limit\"}".utf8)
+        XCTAssertFalse(QuarkParsing.isBusinessSuccess(body))
+        XCTAssertEqual(QuarkParsing.message(body), "download file size limit")
+    }
+
     // MARK: - WebDAV 解析
 
     func testWebDAVXMLParsingAndPathEncoding() {

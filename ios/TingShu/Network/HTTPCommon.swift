@@ -6,6 +6,9 @@ import FoundationNetworking
 enum TingShuHTTP {
     /// 与 Android `Api.UA` 完全一致（夸克接口做 UA 校验）。
     static let userAgent = "Mozilla/5.0 (Linux; Android 14; PJZ110 Build/UKQ1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36 Quark/7.5.0"
+    /// 夸克 `/file/download` 专用：移动 UA 在约 50MiB 以上文件被 `code=23018 download file size limit` 拦截，
+    /// 仅换 PC 客户端 UA 即通过（137 号盘 001/002 实测，查询参数不变）。列表/封面等继续用 `userAgent`。
+    static let quarkDownloadUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 quark-cloud-drive/2.5.20"
     static let quarkReferer = "https://pan.quark.cn/"
     static let quarkOrigin = "https://pan.quark.cn"
 

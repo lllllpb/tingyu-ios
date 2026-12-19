@@ -363,6 +363,13 @@ final class AudioPlayerController: NSObject, ObservableObject {
             let message = error.localizedDescription
             state.prep = false
             log.append("resolve 失败: \(message)")
+            // 切集时上一集的 backend 仍挂着：不摘掉的话 replay() 会当作「原地重播」继续播旧集，
+            // 重试阶梯永远不会重新 resolve（日志里只有 pause pos=… 与「重试：原地重播」，无第二次 resolve）。
+            if backend != nil {
+                backendToken = UUID()
+                backend?.stop()
+                backend = nil
+            }
             // 阶段 A：解析失败同样进入重试阶梯（不能只写 UI 状态后卡死）
             handleFailure(message, generation: generation)
         }
