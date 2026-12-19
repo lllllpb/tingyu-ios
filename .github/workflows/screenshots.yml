@@ -98,9 +98,10 @@ jobs:
           manifest = os.path.join(base, "manifest.json")
           if os.path.exists(manifest):
               for item in json.load(open(manifest)):
-                  name = item.get("suggestedHumanReadableName") or item.get("exportedFileName")
-                  src = os.path.join(base, item["exportedFileName"])
-                  if os.path.exists(src) and name:
+                  fn = item.get("exportedFileName") or ""
+                  name = item.get("suggestedHumanReadableName") or fn
+                  src = os.path.join(base, fn)
+                  if fn and name and os.path.exists(src):
                       shutil.copyfile(src, os.path.join("../screenshots", name + ".png"))
           PY
           ls -la ../screenshots
