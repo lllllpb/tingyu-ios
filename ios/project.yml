@@ -58,6 +58,19 @@ targets:
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TingShu.app/TingShu"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
+  TingShuUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: TingShu
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.minis.tingshu.uitests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: TingShu
+
 schemes:
   TingShu:
     build:
@@ -72,3 +85,12 @@ schemes:
         - TingShuTests
     archive:
       config: Release
+  Screenshots:
+    build:
+      targets:
+        TingShu: all
+        TingShuUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - TingShuUITests

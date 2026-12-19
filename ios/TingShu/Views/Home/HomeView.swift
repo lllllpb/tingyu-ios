@@ -690,6 +690,7 @@ private struct BookCard: View {
                 .shadow(color: palette.shadowSoft, radius: 3, x: 0, y: 1)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("book-\(book.id)")
             .overlay(alignment: .topTrailing) {
                 if selecting {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
