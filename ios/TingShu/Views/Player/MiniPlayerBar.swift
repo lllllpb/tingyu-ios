@@ -123,7 +123,7 @@ struct MiniPlayerBar: View {
     }
 
     private var coverTitle: String {
-        player.state.title.isEmpty ? "听书" : player.state.title
+        player.state.title.isEmpty ? "听屿" : player.state.title
     }
 
     private var coverURL: String? {

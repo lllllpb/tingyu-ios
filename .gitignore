@@ -9,3 +9,6 @@ ios/*.xcodeproj/
 ios/*.ipa
 *.xcuserstate
 .DS_Store
+
+# local release artifacts
+dist/

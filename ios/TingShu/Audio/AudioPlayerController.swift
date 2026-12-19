@@ -1111,9 +1111,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
         let metaTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let displayTitle = !bookTitle.isEmpty ? bookTitle : (!metaTitle.isEmpty ? metaTitle : folderName)
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: state.title.isEmpty ? "听书" : state.title,
+            MPMediaItemPropertyTitle: state.title.isEmpty ? "听屿" : state.title,
             MPMediaItemPropertyArtist: displayTitle.isEmpty ? "小小书房" : displayTitle,
-            MPMediaItemPropertyAlbumTitle: displayTitle.isEmpty ? "听书" : displayTitle,
+            MPMediaItemPropertyAlbumTitle: displayTitle.isEmpty ? "听屿" : displayTitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.livePos,
             MPMediaItemPropertyPlaybackDuration: clock.liveDur,
             MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.speed : 0

@@ -158,7 +158,7 @@ enum BookArt {
     }
 
     static func index(for title: String) -> Int {
-        let key = title.isEmpty ? "听书" : title
+        let key = title.isEmpty ? "听屿" : title
         return Int(stableHash(key) % UInt32(pairs.count))
     }
 
@@ -172,7 +172,7 @@ enum BookArt {
         if let dot = text.lastIndex(of: "."), text.distance(from: dot, to: text.endIndex) <= 5 {
             text = String(text[..<dot])
         }
-        if text.isEmpty { text = "听书" }
+        if text.isEmpty { text = "听屿" }
         return String(text.prefix(28))
     }
 }

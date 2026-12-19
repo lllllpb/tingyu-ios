@@ -537,7 +537,7 @@ struct BookmarksSheet: View {
         let p = Theme.palette(scheme)
         let list = bookmarks
         VStack(spacing: 0) {
-            PlaybackSheetHeader(title: "听书书签", subtitle: player.folderName.isEmpty ? "当前专辑" : player.folderName, palette: p) { dismiss() }
+            PlaybackSheetHeader(title: "听屿书签", subtitle: player.folderName.isEmpty ? "当前专辑" : player.folderName, palette: p) { dismiss() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     addBox(p)

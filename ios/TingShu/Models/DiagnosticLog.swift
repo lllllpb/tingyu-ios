@@ -12,7 +12,7 @@ enum AppInfo {
     /// 升级判定用（Android 用 packageInfo.lastUpdateTime）。
     static var versionKey: String { "\(version)+\(build)" }
 
-    static var versionLine: String { "听书 iOS v\(version) (\(build))" }
+    static var versionLine: String { "听屿 iOS v\(version) (\(build))" }
 }
 
 /// 250 行环形诊断日志（对应 PlayerService 的 ArrayDeque 日志）。

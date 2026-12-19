@@ -44,7 +44,7 @@ enum BackupError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .badFormat: return "不是听书备份文件"
+        case .badFormat: return "不是听屿备份文件"
         case .decodeFailed(let m): return "备份解析失败：\(m)"
         case .encodeFailed(let m): return "备份生成失败：\(m)"
         }
