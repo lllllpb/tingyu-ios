@@ -3294,4 +3294,34 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(LibraryTreeSummary.emptyHint(audioCount: 5), "无子目录 · 含 5 个音频，去浏览页查看")
     }
 
+    func testPlaylistSortModesNaturalAndStable() {
+        let items = [
+            MediaItem(id: "e10", name: "第10集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "bonusA", name: "番外.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "e2", name: "第2集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "e1", name: "第1集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "bonusB", name: "番外.mp3", dir: false, ext: "mp3")
+        ]
+        XCTAssertEqual(MediaSorter.sortPlaylist(items, mode: .original).map { $0.id }, ["e10", "bonusA", "e2", "e1", "bonusB"])
+        XCTAssertEqual(MediaSorter.sortPlaylist(items, mode: .nameAsc).map { $0.id }, ["e1", "e2", "e10", "bonusA", "bonusB"])
+        XCTAssertEqual(MediaSorter.sortPlaylist(items, mode: .nameDesc).map { $0.id }, ["bonusA", "bonusB", "e10", "e2", "e1"])
+        XCTAssertEqual(MediaSorter.sortPlaylist(items, mode: .nameAsc).count, items.count)
+    }
+
+    func testPlaylistReorderLocatesCurrentItem() {
+        let original = [
+            MediaItem(id: "c", name: "第3集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "a", name: "第1集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "b", name: "第2集.mp3", dir: false, ext: "mp3")
+        ]
+        let current = original[0]
+        let asc = MediaSorter.sortPlaylist(original, mode: .nameAsc)
+        let currentIdx = MediaSorter.indexOfCurrent(asc, current: current)
+        XCTAssertEqual(currentIdx, 2)
+        XCTAssertEqual(asc[currentIdx ?? 0].id, current.id)
+        let back = MediaSorter.sortPlaylist(original, mode: .original)
+        XCTAssertEqual(MediaSorter.indexOfCurrent(back, current: current), 0)
+        XCTAssertNil(MediaSorter.indexOfCurrent(asc, current: MediaItem(id: "zz", name: "不存在.mp3", dir: false, ext: "mp3")))
+    }
+
 }

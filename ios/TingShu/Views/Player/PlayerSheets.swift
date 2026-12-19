@@ -111,6 +111,15 @@ struct ChaptersSheet: View {
             .padding(.horizontal, 16)
             .padding(.top, 4)
 
+            HStack(spacing: 6) {
+                ForEach(PlaylistSortMode.allCases) { mode in
+                    sortButton(mode, p)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(spacing: 0) {
@@ -136,9 +145,33 @@ struct ChaptersSheet: View {
                         proxy.scrollTo(target, anchor: .center)
                     }
                 }
+                .onChange(of: player.queueIndex) { newIndex in
+                    guard newIndex >= 0, search.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(newIndex, anchor: .center)
+                    }
+                }
             }
         }
         .background(p.bg.ignoresSafeArea())
+    }
+
+    private func sortButton(_ mode: PlaylistSortMode, _ p: ThemePalette) -> some View {
+        let active = player.queueSortMode == mode
+        return Button {
+            player.setQueueSortMode(mode)
+        } label: {
+            Text(mode.shortTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(active ? p.accent : p.text2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(active ? p.accentTint : p.card))
+                .overlay(Capsule().strokeBorder(active ? p.accent.opacity(0.45) : p.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(mode.title)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private var subtitle: String {

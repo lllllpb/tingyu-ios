@@ -7,6 +7,8 @@ struct FolderMergeSheet: View {
     let parentPath: String
     let parentName: String
     let initialSelections: [FolderMergeSelection]
+    /// 合并成功回调（取消不触发）；供上层联动关闭/刷新。
+    let onMerged: (() -> Void)?
 
     @EnvironmentObject private var env: AppEnvironment
     @Environment(\.dismiss) private var dismiss
@@ -17,11 +19,12 @@ struct FolderMergeSheet: View {
     @State private var merging = false
     @State private var errorText: String?
 
-    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection]) {
+    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection], onMerged: (() -> Void)? = nil) {
         self.sourceId = sourceId
         self.parentPath = parentPath
         self.parentName = parentName
         self.initialSelections = selections
+        self.onMerged = onMerged
         _selections = State(initialValue: selections)
         let cleanParent = ScrapeNaming.cleanBookTitle(parentName)
         let parentIsCategory = parentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ["音书", "有声", "夸克云盘"].contains(parentName)
@@ -215,6 +218,7 @@ struct FolderMergeSheet: View {
             merging = false
             if id != nil {
                 env.toasts.show("已合并为一本并开始刮削")
+                onMerged?()
                 dismiss()
             } else {
                 errorText = "合并失败：选中的目录里没有音频，或正在扫描/刮削中"

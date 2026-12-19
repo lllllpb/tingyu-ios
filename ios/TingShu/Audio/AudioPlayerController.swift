@@ -13,6 +13,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
     @Published private(set) var currentSource: Source?
     @Published private(set) var queue: [MediaItem] = []
     @Published private(set) var queueIndex: Int = -1
+    /// 播放列表排序模式（综合=原队列）；切换只重排队列，不打断当前播放。
+    @Published private(set) var queueSortMode: PlaylistSortMode = .original
+    /// 原始队列备份（综合排序与重排基准）。
+    private var originalQueue: [MediaItem] = []
     @Published private(set) var folderName: String = ""
     @Published private(set) var currentDirId: String = ""
     @Published private(set) var currentDirPath: String = ""
@@ -203,11 +207,29 @@ final class AudioPlayerController: NSObject, ObservableObject {
         configureAudioSession()
         setupRemoteCommands()
         queue = playable
+        originalQueue = playable
+        queueSortMode = .original
         currentSource = source
         folderName = folder
         currentDirId = dirId.isEmpty ? source.id : dirId
         currentDirPath = dirPath
         playIndex(startIndex)
+        persistQueueSnapshot()
+    }
+
+    /// 切换播放列表排序：只重排队列、按 id+name 重定位当前条目并同步快照，
+    /// 不调用 playIndex，当前集/进度/播放状态保持不变。
+    func setQueueSortMode(_ mode: PlaylistSortMode) {
+        guard mode != queueSortMode else { return }
+        if originalQueue.count != queue.count { originalQueue = queue }
+        let current = (queueIndex >= 0 && queueIndex < queue.count) ? queue[queueIndex] : nil
+        let reordered = MediaSorter.sortPlaylist(originalQueue, mode: mode)
+        queueSortMode = mode
+        queue = reordered
+        if let current, let idx = MediaSorter.indexOfCurrent(reordered, current: current) {
+            queueIndex = idx
+        }
+        log.append("queue.sort mode=\(mode.rawValue) idx=\(queueIndex + 1)/\(queue.count)")
         persistQueueSnapshot()
     }
 

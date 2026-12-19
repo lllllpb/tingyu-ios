@@ -81,6 +81,8 @@ struct BrowseView: View {
     private var currentCrumb: BrowseCrumb { stack.last ?? BrowseCrumb(id: seed.dirId, path: seed.dirPath, name: seed.folder) }
     private var currentName: String { currentCrumb.name }
     private var crumbSub: String { stack.map { $0.name }.joined(separator: " / ") }
+    /// 面包屑路径键：切目录即重建列表 ScrollView，丢掉旧 contentOffset（否则长列表进短目录整页空白）。
+    private var crumbKey: String { stack.map { $0.id }.joined(separator: "/") }
 
     /// 当前位于分卷/容器子目录时解析出的父书名（如 1-400 → 我的26岁女房客）；不越界取来源根名。
     private var effectiveCurrentBookName: String {
@@ -294,6 +296,7 @@ struct BrowseView: View {
             }
             .padding(.bottom, 130)
         }
+        .id(crumbKey)
     }
 
     @ViewBuilder

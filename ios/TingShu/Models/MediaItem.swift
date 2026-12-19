@@ -74,6 +74,29 @@ struct MediaItem: Codable, Hashable, Identifiable {
     var needsTranscode: Bool { !dir && AudioExt.isAudio(ext) && !AudioExt.isNativelyPlayable(ext) }
 }
 
+/// 播放列表排序模式：综合=原始队列（卷/集原序），文件名升/降=自然序（数字按数值比较、同名稳定）。
+enum PlaylistSortMode: String, CaseIterable, Identifiable {
+    case original, nameAsc, nameDesc
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "综合排序"
+        case .nameAsc: return "文件名升序"
+        case .nameDesc: return "文件名降序"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .original: return "综合"
+        case .nameAsc: return "文件名 ↑"
+        case .nameDesc: return "文件名 ↓"
+        }
+    }
+}
+
 enum MediaSorter {
 
     /// 目录在前，随后中文自然排序（等价 JS `localeCompare('zh-Hans-CN', {numeric:true})`）。
@@ -109,6 +132,24 @@ enum MediaSorter {
             return (playable, mapped)
         }
         return (playable, min(max(0, index), playable.count - 1))
+    }
+
+    /// 播放列表重排（不改条目本身）：综合=原样返回；升/降序按文件名自然序，同名保持原相对顺序。
+    static func sortPlaylist(_ items: [MediaItem], mode: PlaylistSortMode) -> [MediaItem] {
+        guard mode != .original, items.count > 1 else { return items }
+        let locale = Locale(identifier: "zh-Hans-CN")
+        let sorted = items.enumerated().sorted { lhs, rhs in
+            let order = lhs.element.name.compare(rhs.element.name, options: [.numeric, .caseInsensitive], range: nil, locale: locale)
+            if order != .orderedSame { return mode == .nameAsc ? order == .orderedAscending : order == .orderedDescending }
+            return lhs.offset < rhs.offset
+        }
+        return sorted.map { $0.element }
+    }
+
+    /// 重排后定位当前条目：先 id+name，再仅 id；找不到返回 nil。
+    static func indexOfCurrent(_ items: [MediaItem], current: MediaItem) -> Int? {
+        if let idx = items.firstIndex(where: { $0.id == current.id && $0.name == current.name }) { return idx }
+        return items.firstIndex(where: { $0.id == current.id })
     }
 
     /// 目录内搜索：按名字（含集号）匹配，匹配结果不改播放队列。

@@ -31,6 +31,8 @@ struct BatchScrapeSheet: View {
     @State private var didInitSelection = false
     @State private var running = false
     @State private var summary: String?
+    @State private var mergeRequest: FolderMergeRequest?
+    @State private var didMerge = false
 
     private var selectedTargets: [ScrapeTarget] {
         targets.filter { selectedIds.contains($0.id) }
@@ -69,6 +71,19 @@ struct BatchScrapeSheet: View {
                 didInitSelection = true
                 selectedIds = Set(targets.map { $0.id })
             }
+        }
+        .sheet(item: $mergeRequest, onDismiss: {
+            if didMerge { dismiss() }
+        }) { request in
+            FolderMergeSheet(
+                sourceId: request.sourceId,
+                parentPath: request.parentPath,
+                parentName: request.parentName,
+                selections: request.selections,
+                onMerged: { didMerge = true }
+            )
+            .environmentObject(env)
+            .environmentObject(store)
         }
     }
 
@@ -218,7 +233,24 @@ struct BatchScrapeSheet: View {
     private func footer(_ p: ThemePalette) -> some View {
         let count = selectedTargets.count
         let disabled = running || count == 0
-        return HStack(spacing: 10) {
+        return VStack(spacing: 10) {
+            if count >= 2 {
+                Button {
+                    openFolderMerge()
+                } label: {
+                    Text("合并为书并刮削 (\(count))")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.accentTint))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.accent.opacity(0.35), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(running)
+                .opacity(running ? 0.45 : 1)
+            }
+            HStack(spacing: 10) {
             Button {
                 clearAndRescrape()
             } label: {
@@ -248,10 +280,31 @@ struct BatchScrapeSheet: View {
             .disabled(disabled)
             .opacity(disabled ? 0.45 : 1)
         }
+        }
         .padding(.horizontal, 18)
         .padding(.top, 10)
         .padding(.bottom, 14)
         .background(p.bg.ignoresSafeArea(edges: .bottom))
+    }
+
+    /// 选中的目标目录 → 合并选择项（保持勾选/目标顺序）。
+    private var mergeSelections: [FolderMergeSelection] {
+        selectedTargets.map { target in
+            FolderMergeSelection(dirId: target.id, dirPath: target.path, name: target.name)
+        }
+    }
+
+    private func openFolderMerge() {
+        let selections = mergeSelections
+        guard selections.count >= 2 else { return }
+        let parent = FolderMergePaths.commonParent(of: selections.map { $0.dirPath })
+        didMerge = false
+        mergeRequest = FolderMergeRequest(
+            sourceId: sourceId,
+            parentPath: parent.path,
+            parentName: parent.name,
+            selections: selections
+        )
     }
 
     // MARK: - 刮削流程
