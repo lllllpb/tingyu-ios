@@ -21,6 +21,28 @@ enum BrowsePath {
         return out
     }
 
+    /// 浏览页初始栈：
+    /// - rootless（详情页进入）：只建 seed 这一层，返回即 dismiss() 回详情；seed 为空或指向来源根时回落根段。
+    /// - 普通入口：根目录 seed 只建根段，非根目录建 [来源根, seed] 两层。
+    static func initialStack(
+        rootName: String,
+        sourceId: String,
+        dirId: String,
+        dirPath: String,
+        folder: String,
+        rootless: Bool
+    ) -> [BrowseCrumb] {
+        let root = BrowseCrumb(id: "", path: "", name: rootName)
+        // 根目录专辑存的是 metaId == src.id / "0" / "/"，不能当 dirId 传给后端
+        guard !LibraryScanner.isRootDirId(dirId, sourceId: sourceId) else { return [root] }
+        let seedCrumb = BrowseCrumb(
+            id: dirId,
+            path: dirPath,
+            name: folder.isEmpty ? rootName : folder
+        )
+        return rootless ? [seedCrumb] : [root, seedCrumb]
+    }
+
     /// 点第 index 段：把 stack 截断到 index（越界夹到首/末段）。
     static func truncated(_ stack: [BrowseCrumb], to index: Int) -> [BrowseCrumb] {
         guard !stack.isEmpty else { return [] }

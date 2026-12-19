@@ -486,21 +486,15 @@ struct BrowseView: View {
             errorText = "这个来源已被删除"
             return
         }
-        if seed.rootless {
-            // 详情页进入：只建 seed 一层，back 即 dismiss() 回详情页，不再先弹到来源根。
-            stack = [BrowseCrumb(
-                id: seed.dirId,
-                path: seed.dirPath,
-                name: seed.folder.isEmpty ? src.name : seed.folder
-            )]
-        } else {
-            var initial: [BrowseCrumb] = [BrowseCrumb(id: "", path: "", name: src.name)]
-            // 根目录专辑存的是 metaId == src.id，不能当 dirId 传给后端
-            if !seed.dirId.isEmpty && seed.dirId != src.id {
-                initial.append(BrowseCrumb(id: seed.dirId, path: seed.dirPath, name: seed.folder.isEmpty ? src.name : seed.folder))
-            }
-            stack = initial
-        }
+        // rootless（详情页进入）只建 seed 一层，返回即 dismiss() 回详情页；普通入口维持 [根, seed] 两层。
+        stack = BrowsePath.initialStack(
+            rootName: src.name,
+            sourceId: src.id,
+            dirId: seed.dirId,
+            dirPath: seed.dirPath,
+            folder: seed.folder,
+            rootless: seed.rootless
+        )
         load()
     }
 

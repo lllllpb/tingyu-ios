@@ -3390,6 +3390,41 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(BrowsePath.canJump([], to: 0))
     }
 
+    func testBrowsePathInitialStackRootlessAndNormalLayers() {
+        // 详情页进入非根目录（rootless）：只建 seed 单层，goBack 时 stack.count == 1 → dismiss 回详情
+        let rootless = BrowsePath.initialStack(
+            rootName: "夸克", sourceId: "s1", dirId: "d1",
+            dirPath: "音书/某书", folder: "某书", rootless: true
+        )
+        XCTAssertEqual(rootless, [BrowseCrumb(id: "d1", path: "音书/某书", name: "某书")])
+        // 普通入口非根目录：仍为 [来源根, seed] 两层
+        let normal = BrowsePath.initialStack(
+            rootName: "夸克", sourceId: "s1", dirId: "d1",
+            dirPath: "音书/某书", folder: "某书", rootless: false
+        )
+        XCTAssertEqual(normal.map { $0.id }, ["", "d1"])
+        XCTAssertEqual(normal.map { $0.name }, ["夸克", "某书"])
+        // seed 为空 / 等于来源根（根目录 metaId）→ 回落根段，rootless 也只有一层根
+        for rootId in ["", "s1", "0", "/"] {
+            let r = BrowsePath.initialStack(
+                rootName: "夸克", sourceId: "s1", dirId: rootId,
+                dirPath: "音书", folder: "某书", rootless: true
+            )
+            XCTAssertEqual(r, [BrowseCrumb(id: "", path: "", name: "夸克")])
+            let n = BrowsePath.initialStack(
+                rootName: "夸克", sourceId: "s1", dirId: rootId,
+                dirPath: "音书", folder: "某书", rootless: false
+            )
+            XCTAssertEqual(n, [BrowseCrumb(id: "", path: "", name: "夸克")])
+        }
+        // 普通入口 folder 为空时 seed 名回落来源名
+        let noFolder = BrowsePath.initialStack(
+            rootName: "夸克", sourceId: "s1", dirId: "d1",
+            dirPath: "", folder: "", rootless: true
+        )
+        XCTAssertEqual(noFolder.map { $0.name }, ["夸克"])
+    }
+
     func testQueueRestorePlanFromSnapshotAndProgress() {
         let items = [
             MediaItem(id: "a", name: "第1集.mp3", dir: false, ext: "mp3"),

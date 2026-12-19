@@ -645,8 +645,10 @@ final class LibraryService: ObservableObject {
         guard depth > 0 else { return out }
         var next = visited
         next.insert(key)
-        // 与 MediaResolver.collectAudio 保持同一子目录过滤与遍历顺序，保证合并书章节缓存与现场拉取一致。
-        let subs = MediaSorter.browseSort(result.items.filter { $0.dir && !LibraryScanner.isJunkDirectory($0.name) })
+        // 保留合并前扫描口径、跳过辅助目录（封面/文本/字幕等），遍历顺序同 MediaResolver.collectAudio。
+        let subs = MediaSorter.browseSort(result.items.filter {
+            $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
+        })
         for sub in subs {
             if Task.isCancelled { break }
             let subId = LibraryScanner.childDirId(sub)
