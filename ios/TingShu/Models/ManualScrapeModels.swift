@@ -38,6 +38,12 @@ enum FolderMergePaths {
         let common = commonPathPrefix(dirPaths.map { parentPath(of: $0) })
         return (common, lastPathComponent(common))
     }
+
+    /// 路径同一性（忽略首尾斜杠差异，用于判断共同父目录是否就是当前浏览目录）。
+    static func samePath(_ a: String, _ b: String) -> Bool {
+        let strip = CharacterSet(charactersIn: "/")
+        return a.trimmingCharacters(in: strip) == b.trimmingCharacters(in: strip)
+    }
 }
 
 /// 手动合并成书记录：用于撤销拆分并恢复合并前的独立书。
@@ -48,6 +54,10 @@ struct ManualBookMerge: Codable, Hashable, Identifiable, Sendable {
     var volumeDirIds: [String]
     var previousBooks: [Book]
     var createdAt: Double
+    /// 合并时共同父目录的 dirId（可选，旧 JSON 缺省 nil）；重扫时屏蔽该父目录自动生成的父书。
+    var parentDirId: String? = nil
+    /// 合并前目录所属书库根 id（可选，旧 JSON 缺省 nil）；拆分时回填，避免落到占位 `manual-merge`。
+    var originalRootId: String? = nil
 }
 
 /// 手动刮削：选中候选 → 写入字段；或清空当前书的刮削字段（自动刮削只作预填）。
@@ -135,10 +145,27 @@ enum ManualFolderMerge {
         )
     }
 
+    /// 拆分恢复书的 rootId：优先记录的原书库根；旧记录回落合并书 rootId（占位 `manual-merge` 归一为空串）。
+    static func restoredRootId(record: ManualBookMerge, mergedBook: Book) -> String {
+        if let original = record.originalRootId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !original.isEmpty, original != rootId {
+            return original
+        }
+        return mergedBook.rootId == rootId ? "" : mergedBook.rootId
+    }
+
+    /// 该合并记录需要从扫描结果中屏蔽的父目录自动书（原 dirId 与归一后 dirId）。
+    static func hiddenParentIds(record: ManualBookMerge) -> [String] {
+        guard let pid = record.parentDirId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty else { return [] }
+        let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(pid, sourceId: record.sourceId))
+        return normalized == pid ? [pid] : [pid, normalized]
+    }
+
     /// 撤销拆分时对「合并前并非独立书」的分卷补回独立条目；合并前的快照书由 AppStore 恢复。
     static func individualBooks(record: ManualBookMerge, mergedBook: Book, now: Double) -> [Book] {
         let sourceId = record.sourceId
         let volumes = mergedBook.volumeDirs ?? []
+        let restoredRoot = restoredRootId(record: record, mergedBook: mergedBook)
         var out: [Book] = []
         for v in volumes {
             let logicalPath = v.dirPath.isEmpty
@@ -150,7 +177,7 @@ enum ManualFolderMerge {
             out.append(Book(
                 id: Book.makeId(sourceId: sourceId, dirId: v.dirId),
                 sourceId: sourceId,
-                rootId: mergedBook.rootId,
+                rootId: restoredRoot,
                 dirId: v.dirId,
                 dirPath: logicalPath,
                 folderName: folder,

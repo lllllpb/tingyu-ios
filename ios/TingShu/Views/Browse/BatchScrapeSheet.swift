@@ -13,6 +13,17 @@ struct BatchScrapeSheet: View {
     let sourceId: String
     let sourceName: String
     let targets: [ScrapeTarget]
+    /// 共同父目录 dirId / 路径（由宿主页传入；仅当合并父目录与宿主目录一致时采用）。
+    let parentDirId: String?
+    let parentPath: String?
+
+    init(sourceId: String, sourceName: String, targets: [ScrapeTarget], parentDirId: String? = nil, parentPath: String? = nil) {
+        self.sourceId = sourceId
+        self.sourceName = sourceName
+        self.targets = targets
+        self.parentDirId = parentDirId
+        self.parentPath = parentPath
+    }
 
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var store: AppStore
@@ -80,6 +91,7 @@ struct BatchScrapeSheet: View {
                 parentPath: request.parentPath,
                 parentName: request.parentName,
                 selections: request.selections,
+                parentDirId: request.parentDirId,
                 onMerged: { didMerge = true }
             )
             .environmentObject(env)
@@ -298,12 +310,17 @@ struct BatchScrapeSheet: View {
         let selections = mergeSelections
         guard selections.count >= 2 else { return }
         let parent = FolderMergePaths.commonParent(of: selections.map { $0.dirPath })
+        let matchedParentDirId: String? = {
+            guard let hostPath = parentPath, FolderMergePaths.samePath(parent.path, hostPath) else { return nil }
+            return parentDirId
+        }()
         didMerge = false
         mergeRequest = FolderMergeRequest(
             sourceId: sourceId,
             parentPath: parent.path,
             parentName: parent.name,
-            selections: selections
+            selections: selections,
+            parentDirId: matchedParentDirId
         )
     }
 

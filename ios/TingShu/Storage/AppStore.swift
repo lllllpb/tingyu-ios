@@ -267,6 +267,7 @@ final class AppStore: ObservableObject {
     func applyScan(rootId: String, scanned: [Book], scannedAt: Double) {
         let mergedIds = Set(manualMerges.map { $0.mergedBookId })
         var hidden = Set<String>()
+        var hiddenParentPaths = Set<String>()
         for m in manualMerges {
             for p in m.previousBooks { hidden.insert(p.id) }
             for v in m.volumeDirIds {
@@ -274,10 +275,22 @@ final class AppStore: ObservableObject {
                 let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(v, sourceId: m.sourceId))
                 hidden.insert(Book.makeId(sourceId: m.sourceId, dirId: normalized))
             }
+            for pid in ManualFolderMerge.hiddenParentIds(record: m) {
+                hidden.insert(Book.makeId(sourceId: m.sourceId, dirId: pid))
+            }
+            if let mergedBook = books.first(where: { $0.id == m.mergedBookId }), !mergedBook.dirPath.isEmpty {
+                hiddenParentPaths.insert("\(m.sourceId)|\(mergedBook.dirPath)")
+            }
         }
-        let filtered = scanned.filter { !mergedIds.contains($0.id) && !hidden.contains($0.id) }
+        let filtered = scanned.filter {
+            !mergedIds.contains($0.id) && !hidden.contains($0.id)
+                && !hiddenParentPaths.contains("\($0.sourceId)|\($0.dirPath)")
+        }
         var merged = LibraryScanner.merge(scanned: filtered, existing: books, rootId: rootId)
-        merged.removeAll { hidden.contains($0.id) && !mergedIds.contains($0.id) }
+        merged.removeAll {
+            !mergedIds.contains($0.id)
+                && (hidden.contains($0.id) || hiddenParentPaths.contains("\($0.sourceId)|\($0.dirPath)"))
+        }
         books = merged
         if let idx = libraryRoots.firstIndex(where: { $0.id == rootId }) {
             libraryRoots[idx].lastScannedAt = scannedAt
@@ -294,7 +307,16 @@ final class AppStore: ObservableObject {
             let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(v, sourceId: record.sourceId))
             hidden.insert(Book.makeId(sourceId: record.sourceId, dirId: normalized))
         }
-        books.removeAll { hidden.contains($0.id) && $0.id != book.id }
+        for pid in ManualFolderMerge.hiddenParentIds(record: record) {
+            hidden.insert(Book.makeId(sourceId: record.sourceId, dirId: pid))
+        }
+        if !book.dirPath.isEmpty {
+            for b in books where b.sourceId == record.sourceId && b.dirPath == book.dirPath {
+                hidden.insert(b.id)
+            }
+        }
+        hidden.remove(book.id)
+        books.removeAll { hidden.contains($0.id) }
         if let idx = books.firstIndex(where: { $0.id == book.id }) {
             books[idx] = book
         } else {

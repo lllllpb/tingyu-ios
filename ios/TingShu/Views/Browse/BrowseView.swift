@@ -56,7 +56,7 @@ struct BrowseView: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showScrape) {
-            BatchScrapeSheet(sourceId: seed.srcId, sourceName: store.source(id: seed.srcId)?.name ?? "", targets: scrapeTargets)
+            BatchScrapeSheet(sourceId: seed.srcId, sourceName: store.source(id: seed.srcId)?.name ?? "", targets: scrapeTargets, parentDirId: currentParentDirId, parentPath: currentCrumb.path)
                 .environmentObject(env)
                 .environmentObject(store)
         }
@@ -68,7 +68,8 @@ struct BrowseView: View {
                 sourceId: seed.srcId,
                 parentPath: currentCrumb.path,
                 parentName: effectiveCurrentBookName,
-                selections: orderedMergeSelections
+                selections: orderedMergeSelections,
+                parentDirId: currentParentDirId
             )
             .environmentObject(env)
             .environmentObject(store)
@@ -83,6 +84,11 @@ struct BrowseView: View {
     private var crumbSub: String { stack.map { $0.name }.joined(separator: " / ") }
     /// 面包屑路径键：切目录即重建列表 ScrollView，丢掉旧 contentOffset（否则长列表进短目录整页空白）。
     private var crumbKey: String { stack.map { $0.id }.joined(separator: "/") }
+
+    /// 当前浏览目录的 dirId（根目录归一为 source.id，与 Book.dirId 口径一致）。
+    private var currentParentDirId: String {
+        LibraryScanner.isRootDirId(currentCrumb.id, sourceId: seed.srcId) ? seed.srcId : currentCrumb.id
+    }
 
     /// 当前位于分卷/容器子目录时解析出的父书名（如 1-400 → 我的26岁女房客）；不越界取来源根名。
     private var effectiveCurrentBookName: String {
@@ -438,6 +444,7 @@ struct BrowseView: View {
             stack.removeLast()
             search = ""
             items = []
+            env.log.append("browse.enter back=1 depth=\(stack.count) dir=\(currentCrumb.id) rows=\(MediaSorter.browseList(items).count)")
             load()
         } else {
             dismiss()
@@ -449,6 +456,7 @@ struct BrowseView: View {
         stack.append(BrowseCrumb(id: dirId(for: item), path: item.path, name: item.name))
         search = ""
         items = []
+        env.log.append("browse.enter back=0 depth=\(stack.count) dir=\(dirId(for: item)) name=\(item.name) rows=\(MediaSorter.browseList(items).count)")
         load()
     }
 
@@ -467,6 +475,7 @@ struct BrowseView: View {
                 guard currentCrumb.id == dirId else { return }
                 items = result.items
                 env.log.append("browse.load dir=\(dirId) items=\(result.items.count) visible=\(MediaSorter.browseList(result.items).count)")
+                env.log.append("browse.rows depth=\(stack.count) dir=\(dirId) items=\(items.count) visible=\(MediaSorter.browseList(items).count)")
                 loading = false
                 if let fresh = result.refreshedBookmark, src.type == .local, fresh != src.bookmark {
                     var updated = src

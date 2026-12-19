@@ -514,7 +514,8 @@ final class LibraryService: ObservableObject {
         sourceId: String,
         parentPath: String,
         title: String,
-        selections: [FolderMergeSelection]
+        selections: [FolderMergeSelection],
+        parentDirId: String? = nil
     ) async -> String? {
         guard let source = store.source(id: sourceId), selections.count >= 2 else { return nil }
         if scanning || scraping {
@@ -558,25 +559,52 @@ final class LibraryService: ObservableObject {
             let key = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(book.dirId, sourceId: sourceId))
             return normalizedIds.contains(key)
         }
+        let resolvedParentDirId = parentDirId ?? store.books.first {
+            $0.sourceId == sourceId && $0.dirPath == parentPath && $0.id != merged.id
+        }?.dirId
+        let originalRootId = resolveOriginalRootId(sourceId: sourceId, parentPath: parentPath, previous: previous)
         let record = ManualBookMerge(
             id: merged.id,
             sourceId: sourceId,
             mergedBookId: merged.id,
             volumeDirIds: volumes.map { $0.dirId },
             previousBooks: previous,
-            createdAt: now
+            createdAt: now,
+            parentDirId: resolvedParentDirId,
+            originalRootId: originalRootId
         )
         store.addManualMerge(book: merged, record: record)
-        log.append("手动合并 \(merged.displayTitle) 卷=\(volumes.count) 集=\(merged.trackCount) 旧书=\(previous.count)")
+        log.append("手动合并 \(merged.displayTitle) 卷=\(volumes.count) 集=\(merged.trackCount) 旧书=\(previous.count) parent=\(resolvedParentDirId ?? "-") root=\(originalRootId ?? "-")")
         scraping = true
         scrapeTotal = 1
         scrapeDone = 0
         scrapeCurrent = merged.displayTitle
-        await scrapeAndStore(book: merged, coverItem: nil, query: nil, lock: false, allowDirectory: true)
+        await scrapeAndStore(book: merged, coverItem: nil, query: nil, lock: false, allowDirectory: true, preserveTitle: true)
         scrapeDone = 1
         scraping = false
         scrapeCurrent = ""
         return merged.id
+    }
+
+    /// 合并书所属书库根：优先沿用被吸收旧书的 rootId，其次按父目录路径匹配已绑定书库根（最长前缀）。
+    private func resolveOriginalRootId(sourceId: String, parentPath: String, previous: [Book]) -> String? {
+        if let existingRoot = previous.map({ $0.rootId }).first(where: {
+            !$0.isEmpty && $0 != ManualFolderMerge.rootId
+        }) {
+            return existingRoot
+        }
+        let roots = store.libraryRoots.filter { $0.sourceId == sourceId }
+        guard !roots.isEmpty else { return nil }
+        let parent = "/" + parentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let matched = roots.filter { root in
+            let trimmed = root.dirPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if trimmed.isEmpty { return true }
+            let rp = "/" + trimmed
+            return parent == rp || parent.hasPrefix(rp + "/")
+        }.max { $0.dirPath.count < $1.dirPath.count }
+        if let matched { return matched.id }
+        // 夸克条目不携带路径（item.path 为空）时无法按路径判定；仅单一书库根时无歧义可用
+        return roots.count == 1 ? roots.first?.id : nil
     }
 
     /// 撤销手动合并：移除合并书，恢复合并前的独立书；对原本不是独立书的分卷补回单项条目。
@@ -616,7 +644,7 @@ final class LibraryService: ObservableObject {
         return out
     }
 
-    private func scrapeAndStore(book: Book, coverItem: MediaItem?, query: String?, lock: Bool, allowDirectory: Bool) async {
+    private func scrapeAndStore(book: Book, coverItem: MediaItem?, query: String?, lock: Bool, allowDirectory: Bool, preserveTitle: Bool = false) async {
         guard let source = store.source(id: book.sourceId) else { return }
         let current = store.book(id: book.id) ?? book
         let item: MediaItem?
@@ -652,7 +680,9 @@ final class LibraryService: ObservableObject {
         let outcome = await scraper.scrape(book: input, candidates: overrideCandidates)
 
         var updated = current
-        if outcome.baikeHit {
+        if preserveTitle {
+            // 手动合并时用户已自定义书名：只回填作者/演播/简介/分类/封面，不覆盖书名
+        } else if outcome.baikeHit {
             if let t = outcome.title, !t.isEmpty {
                 updated.title = t
             } else if let oq = overrideCandidates?.first {
@@ -684,7 +714,7 @@ final class LibraryService: ObservableObject {
         if !updated.coverURL.isEmpty {
             covers.load(coverURL: updated.coverURL)
         }
-        log.append("书库刮削 \(updated.displayTitle) cover=\(updated.coverSource.rawValue) meta=\(updated.metaSource ?? "-") baike=\(outcome.baikeHit)")
+        log.append("书库刮削 \(updated.displayTitle) cover=\(updated.coverSource.rawValue) meta=\(updated.metaSource ?? "-") baike=\(outcome.baikeHit) title=\(preserveTitle ? "preserved" : "auto")")
     }
 
     /// 把刮削出的 author / narrator / desc / category / metaSource 同步落盘到 AlbumMeta（旧页面 / 备份兼容）。

@@ -7,6 +7,15 @@ struct FolderMergeRequest: Identifiable {
     let parentPath: String
     let parentName: String
     let selections: [FolderMergeSelection]
+    let parentDirId: String?
+
+    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection], parentDirId: String? = nil) {
+        self.sourceId = sourceId
+        self.parentPath = parentPath
+        self.parentName = parentName
+        self.selections = selections
+        self.parentDirId = parentDirId
+    }
 }
 
 /// 资源库目录树状态：按节点（来源 → 书库根 → 目录/卷）懒加载子目录 + 多选合并。
@@ -21,6 +30,8 @@ final class LibraryTreeModel: ObservableObject {
     @Published var selecting = false
     @Published var selection: [FolderMergeSelection] = []
     @Published var selectionSourceId: String?
+    /// 每个选中目录的父目录 dirId（按 dirPath 记录；合并时若一致则作为 parentDirId 落盘）。
+    @Published var selectionParentDirIds: [String: String] = [:]
     @Published var pendingMerge: FolderMergeRequest?
 
     static func nodeKey(sourceId: String, dirId: String) -> String {
@@ -93,21 +104,27 @@ final class LibraryTreeModel: ObservableObject {
     func clearSelection() {
         selection.removeAll()
         selectionSourceId = nil
+        selectionParentDirIds.removeAll()
     }
 
     /// 加入/移出合并选择；`false` 表示跨来源被拒（由视图提示）。
     @discardableResult
-    func toggleSelection(sourceId: String, item: MediaItem, parentPath: String) -> Bool {
+    func toggleSelection(sourceId: String, item: MediaItem, parentPath: String, parentDirId: String? = nil) -> Bool {
         if let current = selectionSourceId, current != sourceId { return false }
         let dirPath = item.path.isEmpty
             ? LibraryScanner.childDirPath(parent: parentPath, childName: item.name)
             : item.path
         if let idx = selection.firstIndex(where: { $0.dirPath == dirPath }) {
             selection.remove(at: idx)
-            if selection.isEmpty { selectionSourceId = nil }
+            selectionParentDirIds.removeValue(forKey: dirPath)
+            if selection.isEmpty {
+                selectionSourceId = nil
+                selectionParentDirIds.removeAll()
+            }
             return true
         }
         selectionSourceId = sourceId
+        if let parentDirId { selectionParentDirIds[dirPath] = parentDirId }
         selection.append(FolderMergeSelection(dirId: LibraryScanner.childDirId(item), dirPath: dirPath, name: item.name))
         return true
     }
@@ -122,11 +139,18 @@ final class LibraryTreeModel: ObservableObject {
     func prepareMerge() {
         guard let sourceId = selectionSourceId, selection.count >= 2 else { return }
         let parent = FolderMergePaths.commonParent(of: selection.map { $0.dirPath })
+        let parentIds = selection.compactMap { selectionParentDirIds[$0.dirPath] }
+        let commonParentDirId: String? = {
+            guard parentIds.count == selection.count, let first = parentIds.first,
+                  parentIds.allSatisfy({ $0 == first }) else { return nil }
+            return first
+        }()
         pendingMerge = FolderMergeRequest(
             sourceId: sourceId,
             parentPath: parent.path,
             parentName: parent.name,
-            selections: selection
+            selections: selection,
+            parentDirId: commonParentDirId
         )
     }
 }
@@ -144,7 +168,7 @@ struct LibraryDirectoryTree: View {
         enum Kind {
             case source(Source)
             case root(Source, LibraryRoot)
-            case dir(Source, MediaItem, dirPath: String, parentPath: String)
+            case dir(Source, MediaItem, dirPath: String, parentPath: String, parentDirId: String)
             case hint(String)
             case error(String)
         }
@@ -206,7 +230,8 @@ struct LibraryDirectoryTree: View {
                 sourceId: request.sourceId,
                 parentPath: request.parentPath,
                 parentName: request.parentName,
-                selections: request.selections
+                selections: request.selections,
+                parentDirId: request.parentDirId
             )
             .environmentObject(env)
             .environmentObject(store)
@@ -250,13 +275,14 @@ struct LibraryDirectoryTree: View {
             out.append(Row(id: "empty|\(key)", depth: depth, kind: .hint(LibraryTreeSummary.emptyHint(audioCount: tree.audioCounts[key] ?? 0))))
             return
         }
+        let rowParentDirId = LibraryScanner.isRootDirId(dirId, sourceId: source.id) ? source.id : dirId
         for item in dirs {
             let childId = LibraryScanner.childDirId(item)
             let childPath = item.path.isEmpty
                 ? LibraryScanner.childDirPath(parent: parentPath, childName: item.name)
                 : item.path
             let rowId = "d|\(source.id)|\(childPath)"
-            out.append(Row(id: rowId, depth: depth, kind: .dir(source, item, dirPath: childPath, parentPath: parentPath)))
+            out.append(Row(id: rowId, depth: depth, kind: .dir(source, item, dirPath: childPath, parentPath: parentPath, parentDirId: rowParentDirId)))
             if tree.isExpanded(LibraryTreeModel.nodeKey(sourceId: source.id, dirId: childId)) {
                 appendChildren(source: source, dirId: childId, parentPath: childPath, depth: depth + 1, into: &out)
             }
@@ -331,8 +357,8 @@ struct LibraryDirectoryTree: View {
             }
             .buttonStyle(.plain)
 
-        case .dir(let source, let item, dirPath: let dirPath, parentPath: let parentPath):
-            dirRow(source: source, item: item, dirPath: dirPath, parentPath: parentPath, depth: row.depth, p: p)
+        case .dir(let source, let item, dirPath: let dirPath, parentPath: let parentPath, parentDirId: let parentDirId):
+            dirRow(source: source, item: item, dirPath: dirPath, parentPath: parentPath, parentDirId: parentDirId, depth: row.depth, p: p)
 
         case .hint(let text):
             HStack(spacing: 6) {
@@ -363,7 +389,7 @@ struct LibraryDirectoryTree: View {
         }
     }
 
-    private func dirRow(source: Source, item: MediaItem, dirPath: String, parentPath: String, depth: Int, p: ThemePalette) -> some View {
+    private func dirRow(source: Source, item: MediaItem, dirPath: String, parentPath: String, parentDirId: String, depth: Int, p: ThemePalette) -> some View {
         let dirId = LibraryScanner.childDirId(item)
         let key = LibraryTreeModel.nodeKey(sourceId: source.id, dirId: dirId)
         let open = tree.isExpanded(key)
@@ -384,7 +410,7 @@ struct LibraryDirectoryTree: View {
 
             Button {
                 if tree.selecting {
-                    if !tree.toggleSelection(sourceId: source.id, item: item, parentPath: parentPath) {
+                    if !tree.toggleSelection(sourceId: source.id, item: item, parentPath: parentPath, parentDirId: parentDirId) {
                         env.toasts.show("一次只能合并同一来源下的目录")
                     }
                 } else {

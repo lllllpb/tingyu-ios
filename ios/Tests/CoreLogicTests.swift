@@ -3324,4 +3324,45 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertNil(MediaSorter.indexOfCurrent(asc, current: MediaItem(id: "zz", name: "不存在.mp3", dir: false, ext: "mp3")))
     }
 
+    func testManualMergeRecordStoresParentAndOriginalRootAndRestoresOnSplit() throws {
+        // 旧 JSON（无 parentDirId / originalRootId 字段）仍可解码
+        let legacyJSON = """
+        {"id":"s1|merge-x","sourceId":"s1","mergedBookId":"s1|merge-x","volumeDirIds":["d1","d2"],"previousBooks":[],"createdAt":1000}
+        """
+        let legacy = try JSONDecoder().decode(ManualBookMerge.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.parentDirId)
+        XCTAssertNil(legacy.originalRootId)
+        XCTAssertTrue(ManualFolderMerge.hiddenParentIds(record: legacy).isEmpty)
+
+        let v1 = BookVolume(dirId: "d1", dirPath: "音书/有声/书/第1季", name: "第1季", trackCount: 2)
+        let v2 = BookVolume(dirId: "d2", dirPath: "音书/有声/书/第2季", name: "第2季", trackCount: 3)
+        let merged = ManualFolderMerge.makeMergedBook(
+            sourceId: "s1", parentPath: "音书/有声/书", title: "书",
+            volumes: [v1, v2], coverItemId: nil, totalSize: 300, now: 1000
+        )
+        let record = ManualBookMerge(
+            id: merged.id, sourceId: "s1", mergedBookId: merged.id,
+            volumeDirIds: ["d1", "d2"], previousBooks: [], createdAt: 1000,
+            parentDirId: "d-parent", originalRootId: "lr-abc"
+        )
+        XCTAssertEqual(ManualFolderMerge.hiddenParentIds(record: record), ["d-parent"])
+        let round = try JSONDecoder().decode(ManualBookMerge.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(round, record)
+        let restored = ManualFolderMerge.individualBooks(record: record, mergedBook: merged, now: 2000)
+        XCTAssertEqual(restored.map { $0.rootId }, ["lr-abc", "lr-abc"])
+        XCTAssertFalse(restored.contains { $0.rootId == ManualFolderMerge.rootId })
+        // 旧记录无 originalRootId：不把占位 manual-merge 写回 rootId
+        let legacyMerged = ManualFolderMerge.makeMergedBook(
+            sourceId: "s1", parentPath: "音书/有声/书", title: "书",
+            volumes: [v1], coverItemId: nil, totalSize: 100, now: 1000
+        )
+        let restoredLegacy = ManualFolderMerge.individualBooks(record: legacy, mergedBook: legacyMerged, now: 2000)
+        XCTAssertEqual(restoredLegacy.map { $0.rootId }, [""])
+    }
+
+    func testFolderMergeSamePathIgnoresEdgeSlashes() {
+        XCTAssertTrue(FolderMergePaths.samePath("音书/有声/剑来", "/音书/有声/剑来/"))
+        XCTAssertFalse(FolderMergePaths.samePath("音书/有声/剑来", "音书/有声/剑来1-7季"))
+    }
+
 }

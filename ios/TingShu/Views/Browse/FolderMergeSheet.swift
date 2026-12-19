@@ -6,6 +6,8 @@ struct FolderMergeSheet: View {
     let sourceId: String
     let parentPath: String
     let parentName: String
+    /// 共同父目录 dirId（可选；重扫时屏蔽父目录自动书）。
+    let parentDirId: String?
     let initialSelections: [FolderMergeSelection]
     /// 合并成功回调（取消不触发）；供上层联动关闭/刷新。
     let onMerged: (() -> Void)?
@@ -19,10 +21,11 @@ struct FolderMergeSheet: View {
     @State private var merging = false
     @State private var errorText: String?
 
-    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection], onMerged: (() -> Void)? = nil) {
+    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection], parentDirId: String? = nil, onMerged: (() -> Void)? = nil) {
         self.sourceId = sourceId
         self.parentPath = parentPath
         self.parentName = parentName
+        self.parentDirId = parentDirId
         self.initialSelections = selections
         self.onMerged = onMerged
         _selections = State(initialValue: selections)
@@ -213,7 +216,8 @@ struct FolderMergeSheet: View {
                 sourceId: sourceId,
                 parentPath: parentPath,
                 title: chosenTitle.isEmpty ? parentName : chosenTitle,
-                selections: selections
+                selections: selections,
+                parentDirId: parentDirId
             )
             merging = false
             if id != nil {
