@@ -11,6 +11,7 @@ struct TingShuApp: App {
                 .environmentObject(env)
                 .environmentObject(env.store)
                 .environmentObject(env.player)
+                .environmentObject(env.player.clock)
                 .environmentObject(env.router)
                 .environmentObject(env.toasts)
                 .environmentObject(env.covers)
@@ -38,9 +39,11 @@ struct RootView: View {
                     HomeView()
                         .tabItem { Label("书架", systemImage: "books.vertical.fill") }
                         .tag(0)
+                        .toolbar(.hidden, for: .tabBar)
                     LibraryManageView()
                         .tabItem { Label("书库", systemImage: "folder.fill") }
                         .tag(1)
+                        .toolbar(.hidden, for: .tabBar)
                 }
                 .navigationDestination(for: AppRoute.self) { route in
                     switch route {
@@ -54,18 +57,26 @@ struct RootView: View {
                 }
             }
             .tint(Theme.palette(effective).accent)
-
-            if showMini {
-                MiniPlayerBar()
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .padding(.bottom, router.path.isEmpty ? 49 : 0)
+            // 迷你条 + 自绘悬浮底栏统一由安全区占位（不再 ZStack 叠放遮挡底部按钮）
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    if showMini {
+                        MiniPlayerBar()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    if router.path.isEmpty {
+                        FloatingTabBar(selection: $router.selectedTab)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.easeInOut(duration: 0.2), value: showMini)
+                .animation(.easeInOut(duration: 0.2), value: router.path.isEmpty)
             }
 
             ToastOverlay()
         }
         .preferredColorScheme(override)
         .background(Theme.palette(effective).bg.ignoresSafeArea())
-        .animation(.easeInOut(duration: 0.2), value: showMini)
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 player.flushProgress()

@@ -19,6 +19,8 @@ struct ThemePalette {
     let err: Color
     let accentTint: Color
     let accentTint2: Color
+    /// 页面顶部浅色渐变起点（参考图浅色顶部渐变方向）。
+    let topWash: Color
 
     var shadowSoft: Color {
         scheme == .dark ? Color.black.opacity(0.35) : Color(hex: 0x1C2A22).opacity(0.10)
@@ -54,7 +56,8 @@ enum Theme {
         ok: Color(hex: 0x2E7D4F),
         err: Color(hex: 0xC0392B),
         accentTint: Color(hex: 0x244D3D).opacity(0.08),
-        accentTint2: Color(hex: 0x244D3D).opacity(0.14)
+        accentTint2: Color(hex: 0x244D3D).opacity(0.14),
+        topWash: Color(hex: 0xE8F0E9)
     )
 
     static let dark = ThemePalette(
@@ -73,11 +76,21 @@ enum Theme {
         ok: Color(hex: 0x7FBD93),
         err: Color(hex: 0xE28080),
         accentTint: Color(hex: 0xBFD4A4).opacity(0.10),
-        accentTint2: Color(hex: 0xBFD4A4).opacity(0.16)
+        accentTint2: Color(hex: 0xBFD4A4).opacity(0.16),
+        topWash: Color(hex: 0x1A251D)
     )
 
     static func palette(_ scheme: ColorScheme) -> ThemePalette {
         scheme == .dark ? dark : light
+    }
+
+    /// 页面背景：浅色顶部渐变 → 页面底色（参考图方向，统一各页视觉）。
+    static func pageBackground(_ p: ThemePalette) -> some View {
+        LinearGradient(
+            colors: [p.topWash, p.bg, p.bg],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 }
 

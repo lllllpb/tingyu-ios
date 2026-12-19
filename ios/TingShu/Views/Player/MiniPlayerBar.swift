@@ -7,6 +7,7 @@ struct MiniPlayerBar: View {
     @EnvironmentObject private var player: AudioPlayerController
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var router: AppRouter
+    @EnvironmentObject private var clock: PlaybackClock
     @Environment(\.colorScheme) private var scheme
 
     @State private var showChapters = false
@@ -14,7 +15,7 @@ struct MiniPlayerBar: View {
     var body: some View {
         let p = Theme.palette(scheme)
         let st = player.state
-        let ratio: Double = st.dur > 0 ? min(1, max(0, st.pos / st.dur)) : 0
+        let ratio: Double = clock.dur > 0 ? min(1, max(0, clock.pos / clock.dur)) : 0
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
@@ -79,6 +80,7 @@ struct MiniPlayerBar: View {
             ChaptersSheet()
                 .environmentObject(env)
                 .environmentObject(player)
+                .environmentObject(clock)
                 .environmentObject(store)
                 .environmentObject(router)
                 .environmentObject(env.covers)

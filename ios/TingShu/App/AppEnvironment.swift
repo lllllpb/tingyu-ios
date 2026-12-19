@@ -94,6 +94,8 @@ final class AppEnvironment: ObservableObject {
                 break
             }
         }
+        // 冷启动续听：只恢复上次队列/当前集/进度到状态与迷你条，不自动播放（点播放走现有 playIndex 续听）。
+        player.restoreLastSession()
     }
 
     /// 清理本地代理条目（切源/退出播放时可选调用）。

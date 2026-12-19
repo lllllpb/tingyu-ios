@@ -49,7 +49,7 @@ struct BookDetailView: View {
     var body: some View {
         let p = Theme.palette(scheme)
         ZStack {
-            p.bg.ignoresSafeArea()
+            Theme.pageBackground(p).ignoresSafeArea()
             if let book = store.book(id: bookId) {
                 ScrollViewReader { proxy in
                     content(book, p, proxy: proxy)
@@ -68,6 +68,7 @@ struct BookDetailView: View {
                 missingView(p)
             }
         }
+        .background(SwipeBackEnabler(enabled: true))
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showManualScrape) {
             ManualScrapeSheet(bookId: bookId)
@@ -107,7 +108,7 @@ struct BookDetailView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
-                .padding(.bottom, 140)
+                .padding(.bottom, 24)
                 .onAppear { refreshResumePosition() }
             }
             .refreshable {
@@ -1083,7 +1084,8 @@ private struct ChapterRowView: View {
                 trailingAccessory(playing: playing)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
+            .frame(minHeight: 58)
             .background(
                 rowShape
                     .fill(selected ? palette.accentTint2 : Color.clear)

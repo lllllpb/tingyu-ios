@@ -9,6 +9,10 @@ import Combine
 final class AudioPlayerController: NSObject, ObservableObject {
 
     @Published private(set) var state = PlayerState()
+    /// 高频播放时钟（pos/dur/buf）：单独发布、≤2Hz，避免整页失效。
+    let clock: PlaybackClock
+    /// 冷启动续听恢复后尚未真正起播：flushProgress 跳过，避免把恢复值当播放进度回写。
+    private var restoredOnly = false
     @Published private(set) var isBuffering = false
     @Published private(set) var currentSource: Source?
     @Published private(set) var queue: [MediaItem] = []
@@ -76,6 +80,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         self.cache = cache
         self.log = log
         self.sleepTimer = sleepTimer
+        self.clock = PlaybackClock()
         super.init()
         self.speed = Float(max(0.5, min(3.0, store.settings.speed)))
         self.state.speed = Double(self.speed)
@@ -237,6 +242,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     func playIndex(_ index: Int, forceIntro: Bool = false, seekTo: Double? = nil) {
         guard index >= 0, index < queue.count, let source = currentSource else { return }
         flushProgress()
+        restoredOnly = false
         endLocalAccess()
         queueIndex = index
         let item = queue[index]
@@ -269,10 +275,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         state.err = ""
         state.ready = false
         state.playing = false
-        state.pos = startPos
-        state.dur = 0
-        state.buf = 0
         state.prep = true
+        clock.reset(pos: startPos, dur: 0, bufMs: 0)
         isBuffering = true
         lastErrorMessage = nil
         outroArmed = false
@@ -572,38 +576,40 @@ final class AudioPlayerController: NSObject, ObservableObject {
         state.prep = false
         isBuffering = false
         if backend.duration > 0 {
-            state.dur = backend.duration
+            clock.update(dur: backend.duration, force: true)
         }
-        if state.dur > 0 {
-            outroArmed = PlaybackPolicy.outroArmed(startPos: state.pos, duration: state.dur, outro: state.outro)
+        let duration = clock.liveDur
+        if duration > 0 {
+            outroArmed = PlaybackPolicy.outroArmed(startPos: clock.livePos, duration: duration, outro: state.outro)
         } else {
             outroArmed = state.outro > 0
         }
-        log.append("ready dur=\(String(format: "%.1f", state.dur))s outro=\(state.outro)s armed=\(outroArmed)")
+        log.append("ready dur=\(String(format: "%.1f", duration))s outro=\(state.outro)s armed=\(outroArmed)")
         if !outroArmed && state.outro > 0 {
-            log.append("outro 本次不启用（起播位置 \(String(format: "%.1f", state.pos))s 已在片尾区间内）")
+            log.append("outro 本次不启用（起播位置 \(String(format: "%.1f", clock.livePos))s 已在片尾区间内）")
         }
         state.playing = backend.isPlaying
         updateNowPlaying()
-        onEvent?("started", ["dur": state.dur])
+        onEvent?("started", ["dur": duration])
     }
 
     private func handleTimeUpdate(pos: Double, dur: Double, token: UUID) {
         guard token == backendToken else { return }
-        state.pos = pos
-        if dur > 0 { state.dur = dur }
+        let bufMs = backend.map { Int64($0.bufferedSeconds * 1000) } ?? clock.liveBufMs
+        // VLC timeChanged / AV periodic 回调在这里节流发布到 clock（≤2Hz）；片尾与落盘仍用实时值。
+        clock.update(pos: pos, dur: dur > 0 ? dur : nil, bufMs: bufMs)
         if let backend {
-            state.playing = backend.isPlaying
-            state.buf = Int64(backend.bufferedSeconds * 1000)
+            let playingNow = backend.isPlaying
+            if state.playing != playingNow { state.playing = playingNow }
         }
         // 片尾监测与 1s 进度落盘由 AVPlayer 的 periodic time observer 驱动（后台音频时钟继续走，不依赖主线程 Timer）
-        if outroArmed, PlaybackPolicy.outroReached(pos: pos, duration: state.dur, outro: state.outro) {
+        if outroArmed, PlaybackPolicy.outroReached(pos: pos, duration: clock.liveDur, outro: state.outro) {
             handleOutro()
             return
         }
         if Date().timeIntervalSince(lastProgressWrite) >= 1.0 {
             lastProgressWrite = Date()
-            persistProgress(t: pos, d: state.dur)
+            persistProgress(t: pos, d: clock.liveDur)
             updateNowPlaying()
         }
     }
@@ -612,7 +618,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         guard token == backendToken, generation == playGeneration else { return }
         log.append("ended: \(currentItem?.name ?? "")")
         if let item = currentItem, let source = currentSource {
-            store.markFinished(srcId: source.id, itemId: item.id, duration: state.dur)
+            store.markFinished(srcId: source.id, itemId: item.id, duration: clock.liveDur)
         }
         state.playing = false
         if sleepTimer.stopAfterEpisode {
@@ -634,7 +640,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             removeRemuxFiles(key: key)
             state.err = ""
             isBuffering = true
-            loadBackend(item: item, url: fallbackURL, startPos: state.pos, generation: generation)
+            loadBackend(item: item, url: fallbackURL, startPos: clock.livePos, generation: generation)
             return
         }
         handleFailure(message, generation: generation)
@@ -708,9 +714,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private func handleOutro() {
         outroArmed = false
-        log.append("片尾触发 pos=\(String(format: "%.1f", state.pos))s outro=\(state.outro)s")
+        log.append("片尾触发 pos=\(String(format: "%.1f", clock.livePos))s outro=\(state.outro)s")
         if let item = currentItem, let source = currentSource {
-            store.markFinished(srcId: source.id, itemId: item.id, duration: state.dur)
+            store.markFinished(srcId: source.id, itemId: item.id, duration: clock.liveDur)
         }
         backend?.pause()
         state.playing = false
@@ -742,7 +748,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         pauseStartedAt = Date()
         backend?.pause()
         state.playing = false
-        log.append("pause pos=\(String(format: "%.1f", state.pos))s")
+        log.append("pause pos=\(String(format: "%.1f", clock.livePos))s")
         flushProgress()
         updateNowPlaying()
     }
@@ -755,7 +761,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         pauseStartedAt = nil
         if target < backend.currentTime - 0.01 {
             backend.seek(to: target)
-            state.pos = target
+            clock.update(pos: target, force: true)
             log.append("恢复播放回退 2s → \(String(format: "%.1f", target))s")
         }
         backend.play()
@@ -777,7 +783,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             restartFromResolve()
             return
         }
-        let pos = state.pos
+        let pos = clock.livePos
         backend.seek(to: pos)
         backend.play()
         state.playing = true
@@ -805,7 +811,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         retryTask = nil
         // 阶段 A：新一代播放重置去抖窗口，否则新 item 在 4s 内快速失败会被吞掉、阶梯停在第一级
         lastErrorAt = .distantPast
-        let pos = state.pos
+        let pos = clock.livePos
         playGeneration += 1
         let generation = playGeneration
         backend?.stop()
@@ -819,17 +825,18 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let maxDuration = state.dur > 0 ? state.dur : seconds
+        let liveDur = clock.liveDur
+        let maxDuration = liveDur > 0 ? liveDur : seconds
         let clamped = max(0, min(seconds, max(0, maxDuration)))
         backend?.seek(to: clamped)
-        state.pos = clamped
-        persistProgress(t: clamped, d: state.dur)
+        clock.update(pos: clamped, force: true)
+        persistProgress(t: clamped, d: liveDur)
         updateNowPlaying()
     }
 
     /// 药丸按钮 / 锁屏跳转：默认步长来自设置（-15s / +30s）。
     func skip(by delta: Double) {
-        seek(to: state.pos + delta)
+        seek(to: clock.livePos + delta)
     }
 
     func skipForward() {
@@ -842,7 +849,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     /// 上一集：pos > 5s 先回本集开头，否则切上一集。
     func previous() {
-        let pos = backend?.currentTime ?? state.pos
+        let pos = backend?.currentTime ?? clock.livePos
         if PlaybackPolicy.prevPosition(pos: pos) != nil {
             seek(to: 0)
             return
@@ -880,6 +887,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         state.prep = false
         isBuffering = false
         flushProgress()
+        restoredOnly = false
         log.append("stop")
     }
 
@@ -925,8 +933,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     /// 「跳到末尾 60 秒」（验证片尾检测）。
     func jumpToNearEnd() {
-        guard state.dur > 0 else { return }
-        seek(to: max(0, state.dur - 60))
+        guard clock.liveDur > 0 else { return }
+        seek(to: max(0, clock.liveDur - 60))
     }
 
     // MARK: - 预取
@@ -1020,13 +1028,15 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private func persistProgress(t: Double, d: Double) {
         guard let item = currentItem, let source = currentSource else { return }
-        store.setProgress(srcId: source.id, itemId: item.id, t: t, d: d, title: item.name, folder: folderName)
+        store.setProgress(srcId: source.id, itemId: item.id, t: t, d: max(d, clock.liveDur), title: item.name, folder: folderName)
     }
 
     public func flushProgress() {
-        guard let item = currentItem, let source = currentSource, state.ready || state.pos > 0 else { return }
-        let pos = backend?.currentTime ?? state.pos
-        store.setProgress(srcId: source.id, itemId: item.id, t: pos, d: state.dur, title: item.name, folder: folderName)
+        guard !restoredOnly else { return }
+        guard let item = currentItem, let source = currentSource, state.ready || clock.livePos > 0 else { return }
+        let pos = backend?.currentTime ?? clock.livePos
+        store.setProgress(srcId: source.id, itemId: item.id, t: pos, d: clock.liveDur, title: item.name, folder: folderName)
+        store.flushProgressNow()
     }
 
     public func persistQueueSnapshot() {
@@ -1042,8 +1052,40 @@ final class AudioPlayerController: NSObject, ObservableObject {
         store.saveQueue(snapshot)
     }
 
+    /// 冷启动续听：只装载上次队列/当前集/进度（不建后端、不请求网络、不自动播放）。
+    /// 用户点播放时走现有 `playIndex` 续听逻辑（重新读取 store.progress）。
+    func restoreLastSession() {
+        guard backend == nil, queue.isEmpty else { return }
+        guard let plan = QueueRestore.plan(snapshot: store.queue, pos: store.pos),
+              let source = store.source(id: plan.srcId) else { return }
+        queue = plan.items
+        originalQueue = plan.items
+        queueSortMode = .original
+        queueIndex = plan.index
+        currentSource = source
+        folderName = plan.folder
+        currentDirId = plan.dirId
+        currentDirPath = plan.dirPath
+        currentItem = plan.item
+        restoredOnly = true
+        state.title = plan.item.name
+        state.sub = plan.folder
+        state.speed = Double(speed)
+        state.outro = store.abConfig(srcId: source.id, folder: plan.folder).outro
+        state.err = ""
+        state.playing = false
+        state.ready = false
+        state.prep = false
+        clock.reset(pos: plan.pos, dur: plan.dur)
+        log.append("续听恢复 \(plan.item.name) idx=\(plan.index + 1)/\(plan.items.count) pos=\(String(format: "%.1f", plan.pos))s dur=\(String(format: "%.1f", plan.dur))s")
+    }
+
     func stateSnapshot() -> PlayerState {
-        state
+        var snapshot = state
+        snapshot.pos = clock.livePos
+        snapshot.dur = clock.liveDur
+        snapshot.buf = clock.liveBufMs
+        return snapshot
     }
 
     /// 阶段 B：书库刮削只写 `store.books`，锁屏书名/封面优先取 Book（displayTitle/coverURL），再回退 AlbumMeta / 目录名。
@@ -1072,8 +1114,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
             MPMediaItemPropertyTitle: state.title.isEmpty ? "听书" : state.title,
             MPMediaItemPropertyArtist: displayTitle.isEmpty ? "小小书房" : displayTitle,
             MPMediaItemPropertyAlbumTitle: displayTitle.isEmpty ? "听书" : displayTitle,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: state.pos,
-            MPMediaItemPropertyPlaybackDuration: state.dur,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: clock.livePos,
+            MPMediaItemPropertyPlaybackDuration: clock.liveDur,
             MPNowPlayingInfoPropertyPlaybackRate: state.playing ? state.speed : 0
         ]
         let bookCover = book?.coverURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

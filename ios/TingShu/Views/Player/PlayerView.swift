@@ -16,7 +16,7 @@ struct PlayerView: View {
     var body: some View {
         let p = Theme.palette(scheme)
         ZStack {
-            p.bg.ignoresSafeArea()
+            Theme.pageBackground(p).ignoresSafeArea()
             VStack(spacing: 0) {
                 topbar(p)
                     .contentShape(Rectangle())
@@ -49,6 +49,7 @@ struct PlayerView: View {
             PlayerSheetHost(kind: kind)
                 .environmentObject(env)
                 .environmentObject(player)
+                .environmentObject(player.clock)
                 .environmentObject(store)
                 .environmentObject(router)
                 .environmentObject(env.covers)
@@ -135,10 +136,13 @@ struct PlayerView: View {
 
     private func artSection(_ p: ThemePalette) -> some View {
         let title = player.state.title.isEmpty ? "未在播放" : player.state.title
-        return BookCoverView(title: title, coverURL: currentCoverURL, cornerRadius: 18)
-            .frame(maxWidth: 300)
+        return BookCoverView(title: title, coverURL: currentCoverURL, cornerRadius: 20)
+            .frame(maxWidth: 272)
+            .padding(14)
+            .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(p.card))
+            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+            .shadow(color: p.shadowBook, radius: 22, x: 0, y: 12)
             .frame(maxWidth: .infinity)
-            .shadow(color: p.shadowBook, radius: 26, x: 0, y: 16)
             .padding(.top, 8)
             .scaleEffect(player.state.playing ? 1.0 : 0.985)
             .animation(.easeInOut(duration: 0.4), value: player.state.playing)
@@ -233,7 +237,9 @@ struct PlayerView: View {
             player.togglePlayPause()
         } label: {
             ZStack {
-                Circle().fill(p.accent).frame(width: 68, height: 68)
+                Circle()
+                    .fill(LinearGradient(colors: [p.accent, p.accent.opacity(0.82)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 68, height: 68)
                 if player.isBuffering && !player.state.ready {
                     ProgressView()
                         .tint(p.onAccent)
@@ -330,14 +336,15 @@ struct PlayerView: View {
 struct PlayerProgressView: View {
     let palette: ThemePalette
     @EnvironmentObject private var player: AudioPlayerController
+    /// 只订阅播放时钟（≤2Hz），不带动整页刷新。
+    @EnvironmentObject private var clock: PlaybackClock
     @State private var dragPos: Double?
 
     var body: some View {
-        let st = player.state
-        let dur = st.dur
-        let pos = min(max(0, dragPos ?? st.pos), max(0.001, dur))
+        let dur = clock.dur
+        let pos = min(max(0, dragPos ?? clock.pos), max(0.001, dur))
         let ratio: Double = dur > 0 ? min(1, max(0, pos / dur)) : 0
-        let bufRatio: Double = dur > 0 ? min(1, max(0, Double(st.buf) / 1000.0 / dur)) : 0
+        let bufRatio: Double = dur > 0 ? min(1, max(0, Double(clock.bufMs) / 1000.0 / dur)) : 0
         return VStack(spacing: 4) {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
@@ -377,6 +384,10 @@ struct PlayerProgressView: View {
             .font(.system(size: 11, weight: .medium).monospacedDigit())
             .foregroundStyle(palette.text3)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(palette.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
     }
 }
 

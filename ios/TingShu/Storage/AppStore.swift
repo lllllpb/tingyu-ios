@@ -10,7 +10,19 @@ final class AppStore: ObservableObject {
     private let keychain: KeychainHelper
 
     @Published private(set) var sources: [Source] = []
-    @Published private(set) var pos: [String: ProgressEntry] = [:]
+    /// 发布用进度快照（节流发布；播放中每秒写入不触发首页/书架整页刷新）。
+    @Published private(set) var posSnapshot: [String: ProgressEntry] = [:]
+    /// 实时进度表（不发布）。`pos` 兼容读取始终返回最新值。
+    private var livePos: [String: ProgressEntry] = [:]
+    var pos: [String: ProgressEntry] { livePos }
+
+    private let progressQueue = DispatchQueue(label: "com.minis.tingshu.progress-persist", qos: .utility)
+    private var progressPersistWork: DispatchWorkItem?
+    private var lastProgressPublish: TimeInterval = 0
+    private var lastProgressPersist: TimeInterval = 0
+    private let progressPublishInterval: TimeInterval = 8
+    private let progressPersistDebounce: TimeInterval = 2
+    private let progressPersistMaxAge: TimeInterval = 5
     @Published private(set) var recent: [RecentEntry] = []
     @Published private(set) var settings: PlayerSettings = PlayerSettings()
     @Published private(set) var ab: [String: ABConfig] = [:]
@@ -29,7 +41,8 @@ final class AppStore: ObservableObject {
 
     func reload() {
         sources = persistence.load([Source].self, from: PersistenceStore.Name.sources) ?? []
-        pos = persistence.load([String: ProgressEntry].self, from: PersistenceStore.Name.pos) ?? [:]
+        livePos = persistence.load([String: ProgressEntry].self, from: PersistenceStore.Name.pos) ?? [:]
+        posSnapshot = livePos
         recent = persistence.load([RecentEntry].self, from: PersistenceStore.Name.recent) ?? []
         settings = persistence.load(PlayerSettings.self, from: PersistenceStore.Name.settings) ?? PlayerSettings()
         ab = persistence.load([String: ABConfig].self, from: PersistenceStore.Name.ab) ?? [:]
@@ -54,7 +67,6 @@ final class AppStore: ObservableObject {
     }
 
     private func persistSources() { persistence.save(sources, to: PersistenceStore.Name.sources) }
-    private func persistPos() { persistence.save(pos, to: PersistenceStore.Name.pos) }
 
     // MARK: - 来源
 
@@ -107,10 +119,63 @@ final class AppStore: ObservableObject {
         entry.at = Date().timeIntervalSince1970 * 1000
         // 常规进度写入清掉 finished（重听已听完的集数时恢复续听）；显式传 finished 时以其为准
         if let finished { entry.finished = finished } else { entry.finished = false }
-        pos[key] = entry
-        pos = PlaybackPolicy.pruneProgress(pos)
-        persistPos()
+        livePos[key] = entry
+        livePos = PlaybackPolicy.pruneProgress(livePos)
         mirrorProgress(key: key, t: entry.t, d: entry.d, at: entry.at, title: title ?? "", folder: folder ?? "")
+        let now = Date().timeIntervalSince1970
+        if finished != nil || now - lastProgressPublish >= progressPublishInterval {
+            lastProgressPublish = now
+            posSnapshot = livePos
+        }
+        scheduleProgressPersist(now: now, force: finished != nil)
+    }
+
+    /// 立即发布进度快照并同步落盘（暂停 / 切集 / 退后台 / 播完）。
+    func flushProgressNow() {
+        progressPersistWork?.cancel()
+        progressPersistWork = nil
+        let now = Date().timeIntervalSince1970
+        lastProgressPublish = now
+        lastProgressPersist = now
+        let snapshot = livePos
+        let persistence = self.persistence
+        posSnapshot = livePos
+        // 串行队列同步落盘：先等此前在途的后台写入结束，再写最新快照，避免旧快照后写覆盖新进度。
+        progressQueue.sync {
+            _ = persistence.save(snapshot, to: PersistenceStore.Name.pos)
+        }
+    }
+
+    private func scheduleProgressPersist(now: TimeInterval, force: Bool) {
+        if force {
+            flushProgressNow()
+            return
+        }
+        if now - lastProgressPersist >= progressPersistMaxAge {
+            lastProgressPersist = now
+            persistProgressAsync()
+            return
+        }
+        progressPersistWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastProgressPersist = Date().timeIntervalSince1970
+                self.lastProgressPublish = self.lastProgressPersist
+                self.posSnapshot = self.livePos
+                self.persistProgressAsync()
+            }
+        }
+        progressPersistWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + progressPersistDebounce, execute: work)
+    }
+
+    private func persistProgressAsync() {
+        let snapshot = livePos
+        let persistence = self.persistence
+        progressQueue.async {
+            _ = persistence.save(snapshot, to: PersistenceStore.Name.pos)
+        }
     }
 
     func progress(srcId: String, itemId: String) -> ProgressEntry? {
@@ -121,9 +186,9 @@ final class AppStore: ObservableObject {
         let key = PlaybackPolicy.progressKey(srcId: srcId, itemId: itemId)
         let old = pos[key]
         let d = duration > 0 ? duration : (old?.d ?? 0)
-        pos[key] = ProgressEntry(t: d, d: d, at: Date().timeIntervalSince1970 * 1000, finished: true)
-        pos = PlaybackPolicy.pruneProgress(pos)
-        persistPos()
+        livePos[key] = ProgressEntry(t: d, d: d, at: Date().timeIntervalSince1970 * 1000, finished: true)
+        livePos = PlaybackPolicy.pruneProgress(livePos)
+        flushProgressNow()
     }
 
     /// 原生 1s 落盘的进度镜像（UserDefaults，键 `p_<cacheKey>`，与 Android SharedPreferences 同构）。
@@ -427,7 +492,7 @@ final class AppStore: ObservableObject {
         var summary = ImportSummary()
         if mode == .replace {
             sources = payload.sources
-            pos = payload.pos
+            livePos = payload.pos
             recent = payload.recent
             settings = payload.settings
             ab = payload.ab
@@ -443,8 +508,8 @@ final class AppStore: ObservableObject {
                 sources.append(s)
             }
             for (k, v) in payload.pos {
-                if let old = pos[k], old.at >= v.at { continue }
-                pos[k] = v
+                if let old = livePos[k], old.at >= v.at { continue }
+                livePos[k] = v
             }
             for (k, v) in payload.ab where ab[k] == nil { ab[k] = v }
             for (k, v) in payload.meta {
@@ -475,12 +540,18 @@ final class AppStore: ObservableObject {
                 manualMerges.append(m)
             }
         }
-        pos = PlaybackPolicy.pruneProgress(pos)
+        livePos = PlaybackPolicy.pruneProgress(livePos)
+        posSnapshot = livePos
+        progressPersistWork?.cancel()
+        progressPersistWork = nil
+        // 等后台串行队列里在途的旧进度快照写完，再用导入后的进度覆盖，避免旧快照后写回滚新值。
+        progressQueue.sync {}
         for s in sources where s.type == .quark {
             if let c = s.cookie, !c.isEmpty { _ = keychain.setQuarkCookie(c, sourceId: s.id) }
         }
         persistence.save(sources, to: PersistenceStore.Name.sources)
-        persistence.save(pos, to: PersistenceStore.Name.pos)
+        persistence.save(livePos, to: PersistenceStore.Name.pos)
+        lastProgressPersist = Date().timeIntervalSince1970
         persistence.save(recent, to: PersistenceStore.Name.recent)
         persistence.save(settings, to: PersistenceStore.Name.settings)
         persistence.save(ab, to: PersistenceStore.Name.ab)

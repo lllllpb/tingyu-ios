@@ -21,7 +21,7 @@ struct LibraryManageView: View {
     var body: some View {
         let p = Theme.palette(scheme)
         ZStack {
-            p.bg.ignoresSafeArea()
+            Theme.pageBackground(p).ignoresSafeArea()
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
                     header(p)
@@ -40,7 +40,7 @@ struct LibraryManageView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
-                .padding(.bottom, 180)
+                .padding(.bottom, 24)
             }
         }
         .toolbar(.hidden, for: .navigationBar)

@@ -1,11 +1,5 @@
 import SwiftUI
 
-struct BrowseCrumb: Hashable {
-    var id: String
-    var path: String
-    var name: String
-}
-
 /// 浏览页：面包屑、目录内搜索（不改播放队列）、定位当前、批量刮削、全部播放、扩展格式角标。
 @MainActor
 struct BrowseView: View {
@@ -20,6 +14,8 @@ struct BrowseView: View {
 
     @State private var stack: [BrowseCrumb] = []
     @State private var items: [MediaItem] = []
+    /// 已加载目录的列表缓存：返回上一层 / 点路径段时立刻恢复旧列表，等新结果到达再替换。
+    @State private var itemsCache: [String: [MediaItem]] = [:]
     @State private var loading = false
     @State private var errorText: String?
     @State private var search: String = ""
@@ -35,7 +31,7 @@ struct BrowseView: View {
         let p = Theme.palette(scheme)
         let visible = MediaSorter.search(MediaSorter.browseList(items), query: search)
         ZStack {
-            p.bg.ignoresSafeArea()
+            Theme.pageBackground(p).ignoresSafeArea()
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
                     topbar(p)
@@ -54,6 +50,18 @@ struct BrowseView: View {
                 mergeBar(p)
             }
         }
+        .background(SwipeBackEnabler(enabled: stack.count <= 1))
+        // 子目录层左缘右滑 = 返回上一层目录；simultaneous 不占用返回键/列表/书卡的点击命中。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard stack.count > 1,
+                          value.startLocation.x < 28,
+                          value.translation.width > 70,
+                          abs(value.translation.height) < abs(value.translation.width) else { return }
+                    goBack()
+                }
+        )
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showScrape) {
             BatchScrapeSheet(sourceId: seed.srcId, sourceName: store.source(id: seed.srcId)?.name ?? "", targets: scrapeTargets, parentDirId: currentParentDirId, parentPath: currentCrumb.path)
@@ -81,7 +89,6 @@ struct BrowseView: View {
     private var source: Source? { store.source(id: seed.srcId) }
     private var currentCrumb: BrowseCrumb { stack.last ?? BrowseCrumb(id: seed.dirId, path: seed.dirPath, name: seed.folder) }
     private var currentName: String { currentCrumb.name }
-    private var crumbSub: String { stack.map { $0.name }.joined(separator: " / ") }
     /// 面包屑路径键：切目录即重建列表 ScrollView，丢掉旧 contentOffset（否则长列表进短目录整页空白）。
     private var crumbKey: String { stack.map { $0.id }.joined(separator: "/") }
 
@@ -126,30 +133,80 @@ struct BrowseView: View {
     // MARK: - 顶部
 
     private func topbar(_ p: ThemePalette) -> some View {
-        HStack(spacing: 8) {
-            iconButton("chevron.left", p, "返回") { goBack() }
-            VStack(spacing: 2) {
-                Text(currentName)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(p.text)
-                    .lineLimit(1)
-                Text(crumbSub)
-                    .font(.system(size: 11))
-                    .foregroundStyle(p.text3)
-                    .lineLimit(1)
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                iconButton("chevron.left", p, "返回") { goBack() }
+                pathBar(p)
             }
-            .frame(maxWidth: .infinity)
-            .multilineTextAlignment(.center)
-            libraryMenu(p)
-            iconButton(selecting ? "checkmark.circle.fill" : "checkmark.circle", p, selecting ? "完成多选" : "多选目录") {
-                toggleSelectMode()
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                libraryMenu(p)
+                iconButton(selecting ? "checkmark.circle.fill" : "checkmark.circle", p, selecting ? "完成多选" : "多选目录") {
+                    toggleSelectMode()
+                }
+                iconButton("sparkles", p, "批量刮削") { openScrape() }
+                iconButton("play.fill", p, "播放全部") { playAll() }
             }
-            iconButton("sparkles", p, "批量刮削") { openScrape() }
-            iconButton("play.fill", p, "播放全部") { playAll() }
         }
         .padding(.horizontal, 14)
         .padding(.top, 6)
         .padding(.bottom, 4)
+    }
+
+    /// Windows 式分段路径：段 = 当前 stack（根段为来源名），点任意段截断回溯并重新加载。
+    private func pathBar(_ p: ThemePalette) -> some View {
+        let segs = BrowsePath.segments(rootName: seed.folder.isEmpty ? (source?.name ?? "") : seed.folder, stack: stack)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(segs.enumerated()), id: \.offset) { idx, seg in
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(p.text3)
+                        }
+                        let current = idx == segs.count - 1
+                        Button {
+                            jumpToSegment(idx)
+                        } label: {
+                            Text(seg.name)
+                                .font(.system(size: current ? 14 : 12.5, weight: current ? .semibold : .medium))
+                                .foregroundStyle(current ? p.text : p.text2)
+                                .lineLimit(1)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(current ? p.card : Color.clear))
+                                .overlay(Capsule().strokeBorder(current ? p.line : Color.clear, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("跳到 \(seg.name)")
+                        .id("path-\(idx)")
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+            .frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+            .onAppear { scrollPathToLast(proxy, count: segs.count, animated: false) }
+            .onChange(of: crumbKey) { _ in
+                let count = BrowsePath.segments(rootName: seed.folder.isEmpty ? (source?.name ?? "") : seed.folder, stack: stack).count
+                scrollPathToLast(proxy, count: count, animated: true)
+            }
+        }
+    }
+
+    private func scrollPathToLast(_ proxy: ScrollViewProxy, count: Int, animated: Bool) {
+        guard count > 0 else { return }
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo("path-\(count - 1)", anchor: .trailing)
+                }
+            } else {
+                proxy.scrollTo("path-\(count - 1)", anchor: .trailing)
+            }
+        }
     }
 
     private func libraryMenu(_ p: ThemePalette) -> some View {
@@ -300,7 +357,7 @@ struct BrowseView: View {
                     }
                 }
             }
-            .padding(.bottom, 130)
+            .padding(.bottom, 16)
         }
         .id(crumbKey)
     }
@@ -439,11 +496,16 @@ struct BrowseView: View {
         load()
     }
 
+    private func cacheKey(_ crumb: BrowseCrumb) -> String {
+        crumb.id.isEmpty ? "__root__" : crumb.id
+    }
+
     private func goBack() {
         if stack.count > 1 {
             stack.removeLast()
             search = ""
-            items = []
+            errorText = nil
+            items = itemsCache[cacheKey(currentCrumb)] ?? []
             env.log.append("browse.enter back=1 depth=\(stack.count) dir=\(currentCrumb.id) rows=\(MediaSorter.browseList(items).count)")
             load()
         } else {
@@ -451,11 +513,27 @@ struct BrowseView: View {
         }
     }
 
+    /// 点路径第 index 段：截断 stack 到该层，立刻恢复已缓存列表并重新加载。
+    private func jumpToSegment(_ index: Int) {
+        guard BrowsePath.canJump(stack, to: index) else { return }
+        let target = BrowsePath.truncated(stack, to: index)
+        guard let crumb = target.last else { return }
+        stack = target
+        search = ""
+        errorText = nil
+        selecting = false
+        selectedDirIds.removeAll()
+        items = itemsCache[cacheKey(crumb)] ?? []
+        env.log.append("browse.jump depth=\(stack.count) dir=\(crumb.id) rows=\(MediaSorter.browseList(items).count)")
+        load()
+    }
+
     private func enter(_ item: MediaItem) {
         if loading { return }
         stack.append(BrowseCrumb(id: dirId(for: item), path: item.path, name: item.name))
         search = ""
-        items = []
+        errorText = nil
+        items = itemsCache[cacheKey(currentCrumb)] ?? []
         env.log.append("browse.enter back=0 depth=\(stack.count) dir=\(dirId(for: item)) name=\(item.name) rows=\(MediaSorter.browseList(items).count)")
         load()
     }
@@ -466,6 +544,8 @@ struct BrowseView: View {
             return
         }
         let dirId = currentCrumb.id
+        let crumb = currentCrumb
+        let cacheId = cacheKey(crumb)
         loading = true
         errorText = nil
         Task {
@@ -474,6 +554,7 @@ struct BrowseView: View {
                 // 切目录途中返回的老结果丢弃
                 guard currentCrumb.id == dirId else { return }
                 items = result.items
+                itemsCache[cacheId] = result.items
                 env.log.append("browse.load dir=\(dirId) items=\(result.items.count) visible=\(MediaSorter.browseList(result.items).count)")
                 env.log.append("browse.rows depth=\(stack.count) dir=\(dirId) items=\(items.count) visible=\(MediaSorter.browseList(items).count)")
                 loading = false
@@ -485,9 +566,13 @@ struct BrowseView: View {
                 maybeSetFolderCover(source: src, items: result.items)
             } catch {
                 guard currentCrumb.id == dirId else { return }
-                items = []
                 loading = false
-                errorText = error.localizedDescription
+                if items.isEmpty {
+                    errorText = error.localizedDescription
+                } else {
+                    // 返回上一层失败：保留旧列表并提示（不清空整页）
+                    env.toasts.show("刷新目录失败：\(error.localizedDescription)")
+                }
             }
         }
     }

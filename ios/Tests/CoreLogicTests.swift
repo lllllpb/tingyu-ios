@@ -3365,4 +3365,124 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(FolderMergePaths.samePath("音书/有声/剑来", "音书/有声/剑来1-7季"))
     }
 
+    // MARK: - 新 8 项：路径分段 / 续听恢复 / 书架多选 / 发布节流
+
+    func testBrowsePathSegmentsAndTruncation() {
+        let stack = [
+            BrowseCrumb(id: "", path: "", name: "夸克"),
+            BrowseCrumb(id: "d1", path: "音书", name: "音书"),
+            BrowseCrumb(id: "d2", path: "音书/某书", name: "某书")
+        ]
+        XCTAssertEqual(BrowsePath.segments(rootName: "夸克", stack: []),
+                       [BrowseCrumb(id: "", path: "", name: "夸克")])
+        XCTAssertEqual(BrowsePath.segments(rootName: "夸克", stack: []).first?.id, "")
+        let segs = BrowsePath.segments(rootName: "夸克", stack: stack)
+        XCTAssertEqual(segs.map { $0.name }, ["夸克", "音书", "某书"])
+        XCTAssertEqual(BrowsePath.truncated(stack, to: 1).map { $0.id }, ["", "d1"])
+        XCTAssertEqual(BrowsePath.truncated(stack, to: 0).map { $0.name }, ["夸克"])
+        XCTAssertEqual(BrowsePath.truncated(stack, to: 99).map { $0.id }, ["", "d1", "d2"])
+        XCTAssertEqual(BrowsePath.truncated(stack, to: -5).map { $0.id }, [""])
+        XCTAssertTrue(BrowsePath.truncated([], to: 2).isEmpty)
+        XCTAssertFalse(BrowsePath.canJump(stack, to: 2))
+        XCTAssertTrue(BrowsePath.canJump(stack, to: 1))
+        XCTAssertTrue(BrowsePath.canJump(stack, to: 0))
+        XCTAssertFalse(BrowsePath.canJump(stack, to: -1))
+        XCTAssertFalse(BrowsePath.canJump([], to: 0))
+    }
+
+    func testQueueRestorePlanFromSnapshotAndProgress() {
+        let items = [
+            MediaItem(id: "a", name: "第1集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "b", name: "第2集.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "c", name: "第3集.mp3", dir: false, ext: "mp3")
+        ]
+        let snapshot = QueueSnapshot(srcId: "s1", folder: "某书", idx: 1, dirId: "d1", dirPath: "音书/某书", items: items)
+        let pos: [String: ProgressEntry] = [
+            "s1|b": ProgressEntry(t: 120, d: 600, at: 1000, finished: false)
+        ]
+        let plan = QueueRestore.plan(snapshot: snapshot, pos: pos)
+        XCTAssertEqual(plan?.index, 1)
+        XCTAssertEqual(plan?.item.id, "b")
+        XCTAssertEqual(plan?.pos, 120)
+        XCTAssertEqual(plan?.dur, 600)
+        XCTAssertEqual(plan?.items.count, 3)
+        XCTAssertEqual(plan?.folder, "某书")
+        XCTAssertEqual(plan?.dirId, "d1")
+        XCTAssertEqual(plan?.dirPath, "音书/某书")
+
+        // 无进度：pos/dur 为 0
+        let noProg = QueueRestore.plan(snapshot: snapshot, pos: [:])
+        XCTAssertEqual(noProg?.pos, 0)
+        XCTAssertEqual(noProg?.dur, 0)
+        // 越界 / 空 items / nil 快照
+        var bad = snapshot; bad.idx = 3
+        XCTAssertNil(QueueRestore.plan(snapshot: bad, pos: pos))
+        var badIdx = snapshot; badIdx.idx = -1
+        XCTAssertNil(QueueRestore.plan(snapshot: badIdx, pos: pos))
+        let empty = QueueSnapshot(srcId: "s1", folder: "f", idx: 0, dirId: "", dirPath: "", items: [])
+        XCTAssertNil(QueueRestore.plan(snapshot: empty, pos: pos))
+        XCTAssertNil(QueueRestore.plan(snapshot: nil, pos: pos))
+        // 负进度夹到 0
+        let neg = QueueRestore.plan(snapshot: snapshot, pos: ["s1|b": ProgressEntry(t: -5, d: -1, at: 1, finished: nil)])
+        XCTAssertEqual(neg?.pos, 0)
+        XCTAssertEqual(neg?.dur, 0)
+    }
+
+    func testShelfSelectionStateAndMergePlan() {
+        var state = ShelfSelectionState()
+        XCTAssertFalse(state.isSelecting)
+        XCTAssertFalse(state.canScrape)
+        state.enter()
+        XCTAssertTrue(state.isSelecting)
+        state.toggle(bookId: "b1")
+        XCTAssertEqual(state.count, 1)
+        XCTAssertTrue(state.canScrape)
+        XCTAssertTrue(state.canRemove)
+        XCTAssertFalse(state.canMerge)
+        state.toggle(bookId: "b2")
+        XCTAssertTrue(state.canMerge)
+        state.toggle(bookId: "b1")
+        XCTAssertFalse(state.isSelected("b1"))
+        XCTAssertTrue(state.isSelected("b2"))
+        state.exit()
+        XCTAssertFalse(state.isSelecting)
+        XCTAssertEqual(state.count, 0)
+
+        let b1 = Book(sourceId: "s1", dirId: "d1", dirPath: "音书/有声/甲", folderName: "甲")
+        let b2 = Book(sourceId: "s1", dirId: "d2", dirPath: "音书/有声/乙", folderName: "乙")
+        let other = Book(sourceId: "s2", dirId: "d3", dirPath: "音书/有声/丙", folderName: "丙")
+        let merged = Book(sourceId: "s1", dirId: "merge-abc", dirPath: "音书/有声", folderName: "合并")
+        let sel = stateWith(["s1|d2", "s1|d1"])
+        XCTAssertEqual(sel.selectedBooks(in: [b1, b2]).map { $0.id }, [b1.id, b2.id])
+
+        let plan = ShelfMergePlan.build(books: [b1, b2], selectedIds: [b1.id, b2.id])
+        XCTAssertEqual(plan?.sourceId, "s1")
+        XCTAssertEqual(plan?.parentPath, "音书/有声")
+        XCTAssertEqual(plan?.parentName, "有声")
+        XCTAssertEqual(plan?.selections.map { $0.dirId }, ["d1", "d2"])
+        XCTAssertNil(ShelfMergePlan.build(books: [b1, b2], selectedIds: [b1.id]))
+        XCTAssertNil(ShelfMergePlan.build(books: [b1, other], selectedIds: [b1.id, other.id]))
+        XCTAssertNil(ShelfMergePlan.build(books: [b1, merged], selectedIds: [b1.id, merged.id]))
+        let noDir = Book(sourceId: "s1", dirId: "", dirPath: "", folderName: "空")
+        XCTAssertNil(ShelfMergePlan.build(books: [b1, noDir], selectedIds: [b1.id, noDir.id]))
+    }
+
+    func testPublishThrottle() {
+        var throttle = PublishThrottle(interval: 0.5)
+        XCTAssertTrue(throttle.shouldPublish(now: 100.0))
+        XCTAssertFalse(throttle.shouldPublish(now: 100.2))
+        XCTAssertFalse(throttle.shouldPublish(now: 100.49))
+        XCTAssertTrue(throttle.shouldPublish(now: 100.5))
+        XCTAssertFalse(throttle.shouldPublish(now: 100.9))
+        XCTAssertTrue(throttle.shouldPublish(now: 101.0))
+        throttle.reset()
+        XCTAssertTrue(throttle.shouldPublish(now: 101.01))
+    }
+
+    private func stateWith(_ ids: [String]) -> ShelfSelectionState {
+        var s = ShelfSelectionState()
+        s.enter()
+        for id in ids { s.toggle(bookId: id) }
+        return s
+    }
 }

@@ -205,9 +205,11 @@ struct ChaptersSheet: View {
                         Text("\(index + 1)")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
                             .foregroundStyle(p.text3)
+                            .frame(width: 32, height: 26)
+                            .background(Capsule().fill(p.card2))
                     }
                 }
-                .frame(width: 34, height: 30)
+                .frame(width: 34, height: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.system(size: 14.5, weight: current ? .semibold : .regular))
@@ -232,7 +234,16 @@ struct ChaptersSheet: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(current ? p.accentTint : Color.clear)
+            .frame(minHeight: 54)
+            .background(current ? p.accentTint2 : Color.clear)
+            .overlay(alignment: .leading) {
+                if current {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(p.accent)
+                        .frame(width: 3)
+                        .padding(.vertical, 9)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -254,6 +265,7 @@ struct ChaptersSheet: View {
 struct ABSheet: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var player: AudioPlayerController
+    @EnvironmentObject private var clock: PlaybackClock
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
@@ -301,10 +313,10 @@ struct ABSheet: View {
                     }
                     HStack(spacing: 8) {
                         smallButton("片头 = 当前进度", p) {
-                            introText = secondsText(player.state.pos)
+                            introText = secondsText(clock.pos)
                         }
-                        smallButton("片尾 = 剩余时长", p, disabled: PlaybackPolicy.outroRemain(dur: player.state.dur, pos: player.state.pos) == nil) {
-                            if let remain = PlaybackPolicy.outroRemain(dur: player.state.dur, pos: player.state.pos), remain > 0 {
+                        smallButton("片尾 = 剩余时长", p, disabled: PlaybackPolicy.outroRemain(dur: clock.dur, pos: clock.pos) == nil) {
+                            if let remain = PlaybackPolicy.outroRemain(dur: clock.dur, pos: clock.pos), remain > 0 {
                                 outroText = secondsText(remain)
                             }
                         }
@@ -514,6 +526,7 @@ struct SleepStatusBlock: View {
 struct BookmarksSheet: View {
     @EnvironmentObject private var env: AppEnvironment
     @EnvironmentObject private var player: AudioPlayerController
+    @EnvironmentObject private var clock: PlaybackClock
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -557,7 +570,7 @@ struct BookmarksSheet: View {
 
     private func addBox(_ p: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("在当前进度 \(TSFormat.mmss(player.state.pos)) 添加书签")
+            Text("在当前进度 \(TSFormat.mmss(clock.pos)) 添加书签")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(p.text2)
             HStack(spacing: 8) {
@@ -636,7 +649,7 @@ struct BookmarksSheet: View {
             folder: player.folderName,
             itemId: item.id,
             itemName: item.name,
-            t: player.state.pos,
+            t: clock.pos,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
             at: Date().timeIntervalSince1970 * 1000
         )
@@ -736,6 +749,7 @@ struct MoreSheet: View {
             PlayerSheetHost(kind: kind)
                 .environmentObject(env)
                 .environmentObject(player)
+                .environmentObject(player.clock)
                 .environmentObject(store)
                 .environmentObject(router)
                 .environmentObject(env.covers)
@@ -868,7 +882,7 @@ struct DiagnosticsSheet: View {
     }
 
     private var diagText: String {
-        let st = player.state
+        let st = player.stateSnapshot()
         var lines: [String] = []
         lines.append(AppInfo.versionLine)
         lines.append("title=\(st.title) sub=\(st.sub)")
