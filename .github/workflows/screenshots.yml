@@ -84,18 +84,25 @@ jobs:
           fi
           if [ -d TestResults.xcresult ]; then
             xcrun xcresulttool export attachments --path TestResults.xcresult --output-path ../screenshots-attachments || true
-            python3 - <<'PY' || true
-            import json, os, shutil
-            base = "../screenshots-attachments"
-            manifest = os.path.join(base, "manifest.json")
-            if os.path.exists(manifest):
-                for item in json.load(open(manifest)):
-                    name = item.get("suggestedHumanReadableName") or item.get("exportedFileName")
-                    src = os.path.join(base, item["exportedFileName"])
-                    if os.path.exists(src) and name:
-                        shutil.copyfile(src, os.path.join("../screenshots", name + ".png"))
-            PY
           fi
+          ls -la ../screenshots
+
+      # heredoc lines must sit at column 0 after YAML dedent, or bash never sees the PY terminator
+      - name: Export xcresult attachments
+        if: always()
+        run: |
+          set +e
+          python3 - <<'PY'
+          import json, os, shutil
+          base = "../screenshots-attachments"
+          manifest = os.path.join(base, "manifest.json")
+          if os.path.exists(manifest):
+              for item in json.load(open(manifest)):
+                  name = item.get("suggestedHumanReadableName") or item.get("exportedFileName")
+                  src = os.path.join(base, item["exportedFileName"])
+                  if os.path.exists(src) and name:
+                      shutil.copyfile(src, os.path.join("../screenshots", name + ".png"))
+          PY
           ls -la ../screenshots
 
       - name: Upload screenshots
