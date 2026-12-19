@@ -6,7 +6,7 @@
 <p align="center"><b>自托管有声书库 · 原生 iOS 播放器</b><br>
 夸克网盘 / WebDAV / 本地文件夹 · 一书一封 · 多源刮削 · 离线缓存 · 后台播放</p>
 
-**iOS 16.0+ · SwiftUI (Swift 5.9) · 4.0.0 (1) · arm64 未签名 IPA**
+**iOS 16.0+ · SwiftUI (Swift 5.9) · 4.0.1 (2) · arm64 未签名 IPA**
 
 ---
 
@@ -14,7 +14,7 @@
 
 **听屿** 是一个原生 iOS 有声书播放器（SwiftUI，无 WebView、无广告、无账号体系、无统计 SDK）。它把你散落在 **夸克网盘 / WebDAV（OpenList、Alist、群晖、Nextcloud…） / 本地文件夹** 里的音频目录，自动递归扫描成一面书架（一书一封），再配上封面、元数据、章节缓存、断点续听、睡眠定时、离线缓存与后台播放。
 
-它是 Android 版 WebView 混合应用「听书」的完整原生重写：保留同一套夸克 / WebDAV 协议、同一套刮削与缓存规则，以及原来的 Bundle ID `com.minis.tingshu`（4.0.0 (1)，iOS 16.0+），因此可以覆盖安装旧版本并沿用原有数据。
+它是 Android 版 WebView 混合应用「听书」的完整原生重写：保留同一套夸克 / WebDAV 协议、同一套刮削与缓存规则，以及原来的 Bundle ID `com.minis.tingshu`（4.0.1 (2)，iOS 16.0+），因此可以覆盖安装旧版本并沿用原有数据。
 
 ## 界面预览
 
@@ -80,7 +80,7 @@
 
 ## 安装（未签名 IPA）
 
-1. 到 [Releases](../../releases) 下载 `TingYu-4.0.0-unsigned.ipa`（未签名，iOS 16.0+）。
+1. 到 [Releases](../../releases) 下载 `TingYu-4.0.1-unsigned.ipa`（未签名，iOS 16.0+）。
 2. 用你自己的 Apple ID / 开发者证书重签后安装（AltStore、SideStore、爱思助手、轻松签等均可）。
 3. Bundle ID 保持 `com.minis.tingshu`；若沿用旧版「听书」的同一签名证书，可直接覆盖安装，书架、进度与来源都会保留（若容器 UUID 变化，封面会按文件名自动回退，也可用内置备份导入迁移）。
 
@@ -123,7 +123,7 @@ ios/
     Support/     Range 解析、MD5、代理协议、格式策略
     Views/       Home / Library / Browse / Player / Theme / Components
     Assets.xcassets  AppIcon 与资源
-  Tests/         Linux Swift 6 可跑的核心逻辑单测（127 项）
+  Tests/         Linux Swift 6 可跑的核心逻辑单测（129 项）
   UITests/       README 截图用 UI 测试
   scripts/       未签名 IPA 构建脚本、演示数据 seed 脚本
 docs/            架构决策、APK 逆向分析、验收清单、阶段交付记录、README 配图
@@ -138,6 +138,7 @@ docs/            架构决策、APK 逆向分析、验收清单、阶段交付�
 
 ## 版本记录
 
+- **4.0.1** — 修复夸克网盘约 50 MiB 以上大体积音频直链解析返回 `23018 download file size limit` 的问题（`/file/download` 改用 PC 客户端 UA，列表 / 探活 / 封面保持移动 UA）；修复切集解析失败时未摘除旧播放后端导致原地重播上一集的问题；完善 README 截图 CI 导出容错。
 - **4.0.0**（听屿）— 更名「听屿」并启用全新 App 图标（耳机环抱书页小岛）；修复书籍详情 / 浏览页底部被迷你播放条遮挡；长章节列表进入与滚动流畅度优化（单次定位、缓存写盘移出主线程、静态阴影）；书架多选合并刮削；面包屑路径栏、左缘侧滑返回、冷启动续听、悬浮胶囊底栏等 8 项体验优化；合并书章节缓存与进度索引。
 
 ## 说明
