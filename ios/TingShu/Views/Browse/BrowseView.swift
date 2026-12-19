@@ -49,7 +49,7 @@ struct BrowseView: View {
                 .onAppear { bootstrapIfNeeded() }
             }
         }
-        .background(SwipeBackEnabler(enabled: stack.count <= 1))
+        .background(SwipeBackEnabler(enabled: initialized && stack.count <= 1))
         // 子目录层左缘右滑 = 返回上一层目录；simultaneous 不占用返回键/列表/书卡的点击命中。
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
@@ -486,12 +486,21 @@ struct BrowseView: View {
             errorText = "这个来源已被删除"
             return
         }
-        var initial: [BrowseCrumb] = [BrowseCrumb(id: "", path: "", name: src.name)]
-        // 根目录专辑存的是 metaId == src.id，不能当 dirId 传给后端
-        if !seed.dirId.isEmpty && seed.dirId != src.id {
-            initial.append(BrowseCrumb(id: seed.dirId, path: seed.dirPath, name: seed.folder.isEmpty ? src.name : seed.folder))
+        if seed.rootless {
+            // 详情页进入：只建 seed 一层，back 即 dismiss() 回详情页，不再先弹到来源根。
+            stack = [BrowseCrumb(
+                id: seed.dirId,
+                path: seed.dirPath,
+                name: seed.folder.isEmpty ? src.name : seed.folder
+            )]
+        } else {
+            var initial: [BrowseCrumb] = [BrowseCrumb(id: "", path: "", name: src.name)]
+            // 根目录专辑存的是 metaId == src.id，不能当 dirId 传给后端
+            if !seed.dirId.isEmpty && seed.dirId != src.id {
+                initial.append(BrowseCrumb(id: seed.dirId, path: seed.dirPath, name: seed.folder.isEmpty ? src.name : seed.folder))
+            }
+            stack = initial
         }
-        stack = initial
         load()
     }
 

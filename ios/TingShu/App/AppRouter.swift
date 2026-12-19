@@ -7,6 +7,8 @@ struct BrowseSeed: Hashable {
     var dirId: String
     var dirPath: String
     var folder: String
+    /// 从详情页进入：面包屑栈只建 seed 这一层，返回即回详情页，不再先弹到来源根。
+    var rootless: Bool = false
 
     static func root(_ source: Source) -> BrowseSeed {
         BrowseSeed(srcId: source.id, dirId: "", dirPath: "", folder: source.name)

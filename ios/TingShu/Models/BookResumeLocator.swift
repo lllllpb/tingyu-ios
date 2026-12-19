@@ -95,8 +95,26 @@ enum BookResumeLocator {
             if let i = items.firstIndex(where: { $0.id == item.id }) { return i }
             return items.firstIndex(where: { $0.name == item.name })
         }
+        // 预建进度索引（O(P) 一次）：精确键 srcId|id 优先，其次任意 key 的后缀 "|id" 兜底；
+        // 语义同 PlaybackPolicy.lookupProgress，避免章节数 N × 进度表 P 的重复线性扫描。
+        var exactProgress: [String: ProgressEntry] = [:]
+        var suffixProgress: [String: ProgressEntry] = [:]
+        let exactPrefix = book.sourceId + "|"
+        for (key, value) in pos {
+            if key.hasPrefix(exactPrefix) {
+                let id = String(key.dropFirst(exactPrefix.count))
+                if exactProgress[id] == nil { exactProgress[id] = value }
+            }
+            let parts = key.components(separatedBy: "|")
+            if parts.count > 1 {
+                for start in 1..<parts.count {
+                    let id = parts[start...].joined(separator: "|")
+                    if !id.isEmpty, suffixProgress[id] == nil { suffixProgress[id] = value }
+                }
+            }
+        }
         func progress(for item: MediaItem) -> ProgressEntry? {
-            PlaybackPolicy.lookupProgress(pos, srcId: book.sourceId, itemId: item.id)
+            exactProgress[item.id] ?? suffixProgress[item.id]
         }
 
         // 1) 正在播这本书：直接定位当前集

@@ -722,7 +722,8 @@ struct BookDetailView: View {
             srcId: book.sourceId,
             dirId: dirId,
             dirPath: dirPath,
-            folder: name
+            folder: name,
+            rootless: true
         ))
     }
 

@@ -2268,6 +2268,19 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(BookResumeLocator.matches(book: book, srcId: "s1", dirId: nil, folderName: "1-400"))
         XCTAssertFalse(BookResumeLocator.matches(book: book, srcId: "s2", dirId: "d-v1"))
         XCTAssertFalse(BookResumeLocator.matches(book: book, srcId: "s1", dirId: "d-other", folderName: "别的书"))
+
+        // 7) 进度索引保留原 lookupProgress 的后缀兜底（来源重建 / srcId 变化）
+        let oldSrcPos = ["sOLD|i2": ProgressEntry(t: 240, d: 1000, at: 9000, finished: false)]
+        let suffix = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: oldSrcPos)
+        XCTAssertEqual(suffix?.index, 1)
+        XCTAssertEqual(suffix?.progress?.t, 240)
+        // 精确键优先于后缀兜底
+        let mixedPos = [
+            "sOLD|i2": ProgressEntry(t: 10, d: 1000, at: 9000, finished: false),
+            "s1|i2": ProgressEntry(t: 250, d: 1000, at: 100, finished: false)
+        ]
+        let exact = BookResumeLocator.locate(book: book, items: items, queue: nil, recent: [], pos: mixedPos)
+        XCTAssertEqual(exact?.progress?.t, 250)
     }
 
     func testCustomCoverSourceAndFallbackPaths() throws {

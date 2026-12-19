@@ -152,7 +152,7 @@ struct RootView: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
         .padding(.horizontal, 14)
-        .padding(.bottom, 8)
+        .padding(.bottom, 14)
     }
 
     private func shelfSelectionAction(_ title: String, icon: String, palette p: ThemePalette, enabled: Bool, primary: Bool, action: @escaping () -> Void) -> some View {

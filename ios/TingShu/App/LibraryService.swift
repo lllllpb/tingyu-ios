@@ -524,9 +524,11 @@ final class LibraryService: ObservableObject {
         }
         var volumes: [BookVolume] = []
         var totalSize: Int64 = 0
+        var orderedItems: [MediaItem] = []
         for sel in selections {
             let dirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(sel.dirId, sourceId: sourceId))
             let items = await collectMergeAudio(source: source, dirId: dirId, depth: 2, visited: [])
+            orderedItems.append(contentsOf: items)
             let size = items.reduce(Int64(0)) { $0 + max(0, $1.size) }
             let dirPath = sel.dirPath.isEmpty
                 ? LibraryScanner.childDirPath(parent: parentPath, childName: sel.name)
@@ -574,6 +576,16 @@ final class LibraryService: ObservableObject {
             originalRootId: originalRootId
         )
         store.addManualMerge(book: merged, record: record)
+        // 合并书没有经过扫描缓存：把本次按选中卷序收集到的章节直接落盘，首次点开详情不再现场逐卷拉取。
+        // JSON 编码与写盘放到主线程外，避免合并完成瞬间卡住界面；合并流程仍等待写盘完成后再返回。
+        if !orderedItems.isEmpty {
+            let cache = chapterCache
+            let mergedId = merged.id
+            let itemsToCache = orderedItems
+            _ = await Task.detached(priority: .utility) {
+                cache.save(bookId: mergedId, items: itemsToCache)
+            }.value
+        }
         log.append("手动合并 \(merged.displayTitle) 卷=\(volumes.count) 集=\(merged.trackCount) 旧书=\(previous.count) parent=\(resolvedParentDirId ?? "-") root=\(originalRootId ?? "-")")
         scraping = true
         scrapeTotal = 1
@@ -617,6 +629,7 @@ final class LibraryService: ObservableObject {
         let restored = ManualFolderMerge.individualBooks(record: record, mergedBook: merged, now: now)
             .filter { !previousIds.contains($0.id) && store.book(id: $0.id) == nil }
         store.removeManualMerge(bookId: bookId)
+        chapterCache.invalidate(bookId: bookId)
         for item in restored {
             store.updateBook(item)
         }
@@ -632,9 +645,8 @@ final class LibraryService: ObservableObject {
         guard depth > 0 else { return out }
         var next = visited
         next.insert(key)
-        let subs = MediaSorter.browseSort(result.items.filter {
-            $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
-        })
+        // 与 MediaResolver.collectAudio 保持同一子目录过滤与遍历顺序，保证合并书章节缓存与现场拉取一致。
+        let subs = MediaSorter.browseSort(result.items.filter { $0.dir && !LibraryScanner.isJunkDirectory($0.name) })
         for sub in subs {
             if Task.isCancelled { break }
             let subId = LibraryScanner.childDirId(sub)
