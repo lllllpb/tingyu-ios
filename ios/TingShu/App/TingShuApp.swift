@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// RootView 底部 chrome（safeAreaInset 内 VStack 实测高度）。
+private struct BottomChromePreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// 页面自身系统底部安全区（用于判断 RootView chrome 是否已由系统传入 destination）。
+struct PageSafeBottomPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 @main
 @MainActor
 struct TingShuApp: App {
@@ -32,6 +48,7 @@ struct RootView: View {
     @State private var showRemoveConfirm = false
     @State private var showShelfMerge = false
     @State private var shelfMergePlan: ShelfMergePlan?
+    @State private var bottomChromeHeight: CGFloat = 0
 
     var body: some View {
         let override = colorSchemeOverride
@@ -60,6 +77,7 @@ struct RootView: View {
                 }
             }
             .tint(Theme.palette(effective).accent)
+            .environment(\.bottomChromeHeight, bottomChromeHeight)
             // 多选操作条 → 迷你条 → 自绘悬浮底栏：全部由这一处安全区占位，从下往上叠放不互相遮挡
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -75,6 +93,14 @@ struct RootView: View {
                         FloatingTabBar(selection: $router.selectedTab)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
+                }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: BottomChromePreferenceKey.self, value: geo.size.height)
+                    }
+                )
+                .onPreferenceChange(BottomChromePreferenceKey.self) { height in
+                    bottomChromeHeight = height
                 }
                 .animation(.easeInOut(duration: 0.2), value: showMini)
                 .animation(.easeInOut(duration: 0.2), value: router.path.isEmpty)

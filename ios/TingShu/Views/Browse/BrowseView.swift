@@ -11,8 +11,10 @@ struct BrowseView: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.bottomChromeHeight) private var bottomChromeHeight
 
     @State private var stack: [BrowseCrumb] = []
+    @State private var pageSafeBottom: CGFloat = 0
     @State private var items: [MediaItem] = []
     /// 已加载目录的列表缓存：返回上一层 / 点路径段时立刻恢复旧列表，等新结果到达再替换。
     @State private var itemsCache: [String: [MediaItem]] = [:]
@@ -49,6 +51,13 @@ struct BrowseView: View {
                 .onAppear { bootstrapIfNeeded() }
             }
         }
+        .padding(.bottom, bottomChromeExtra(chrome: bottomChromeHeight, safeBottom: pageSafeBottom))
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: PageSafeBottomPreferenceKey.self, value: geo.safeAreaInsets.bottom)
+            }
+        )
+        .onPreferenceChange(PageSafeBottomPreferenceKey.self) { pageSafeBottom = $0 }
         .background(SwipeBackEnabler(enabled: initialized && stack.count <= 1))
         // 子目录层左缘右滑 = 返回上一层目录；simultaneous 不占用返回键/列表/书卡的点击命中。
         .simultaneousGesture(

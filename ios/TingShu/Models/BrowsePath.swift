@@ -56,3 +56,10 @@ enum BrowsePath {
         return index >= 0 && index < stack.count - 1
     }
 }
+
+/// 底部 chrome 占位补充：RootView 的底部 safeAreaInset 不会传给 navigationDestination 推入的页面，
+/// 仅当页面自身系统安全区不足 chrome 高度时补足 chrome 高度；系统已传递足够安全区或 chrome 为 0 时返回 0。
+func bottomChromeExtra(chrome: CGFloat, safeBottom: CGFloat) -> CGFloat {
+    guard chrome > 0, safeBottom < chrome else { return 0 }
+    return chrome
+}

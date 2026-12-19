@@ -403,7 +403,7 @@ struct HomeView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .tracking(1.4)
                     .foregroundStyle(p.text3)
-                VStack(alignment: .leading, spacing: 18) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(Array(shelfRows(books).enumerated()), id: \.offset) { entry in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 14) {

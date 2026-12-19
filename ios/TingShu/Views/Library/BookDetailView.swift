@@ -24,6 +24,7 @@ struct BookDetailView: View {
     @EnvironmentObject private var router: AppRouter
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.bottomChromeHeight) private var bottomChromeHeight
 
     @State private var tab: BookDetailTab = .chapters
     @State private var chapters: [MediaItem] = []
@@ -42,6 +43,7 @@ struct BookDetailView: View {
     @State private var fileLiveDirs: [MediaItem] = []
     @State private var fileLiveLoading = false
     @State private var fileLiveError: String?
+    @State private var pageSafeBottom: CGFloat = 0
 
     /// 不直接观察播放器：避免 0.5s `state.pos` 刷新重算整页；播放状态交给轻量行视图 / 主按钮子视图观察。
     private var player: AudioPlayerController { env.player }
@@ -56,7 +58,7 @@ struct BookDetailView: View {
                         .task(id: bookId) {
                             await reloadChapters(forceRefresh: false)
                             await MainActor.run {
-                                focusResume(proxy)
+                                focusResumeOnOpen(proxy)
                             }
                         }
                         .sheet(item: $customCoverBook) { target in
@@ -68,6 +70,13 @@ struct BookDetailView: View {
                 missingView(p)
             }
         }
+        .padding(.bottom, bottomChromeExtra(chrome: bottomChromeHeight, safeBottom: pageSafeBottom))
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: PageSafeBottomPreferenceKey.self, value: geo.safeAreaInsets.bottom)
+            }
+        )
+        .onPreferenceChange(PageSafeBottomPreferenceKey.self) { pageSafeBottom = $0 }
         .background(SwipeBackEnabler(enabled: true))
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showManualScrape) {
@@ -109,7 +118,6 @@ struct BookDetailView: View {
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
                 .padding(.bottom, 24)
-                .onAppear { refreshResumePosition() }
             }
             .refreshable {
                 await reloadChapters(forceRefresh: true)
@@ -348,7 +356,7 @@ struct BookDetailView: View {
 
                 if resumePosition != nil, total > 0 {
                     Button {
-                        focusResume(proxy)
+                        focusResumeManual(proxy)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down.to.line")
@@ -446,7 +454,12 @@ struct BookDetailView: View {
                 .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
                 .clipShape(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-                .shadow(color: p.shadowSoft, radius: 10, x: 0, y: 4)
+                // 投影下沉到静态背景层（不随 LazyVStack 行内容合成），避免深层定位时整块重绘
+                .background(
+                    RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous)
+                        .fill(p.card)
+                        .shadow(color: p.shadowSoft, radius: 10, x: 0, y: 4)
+                )
 
                 if collapsed && total > visibleCount {
                     Button {
@@ -775,11 +788,19 @@ struct BookDetailView: View {
         do {
             let items = try await env.resolver.audioItems(forBook: book, source: source)
             guard !Task.isCancelled, store.book(id: bookId)?.id == book.id else { return }
-            chapters = items
+            let cache = env.chapterCache
+            let bid = book.id
+            let itemsToCache = items
+            // JSON 编码 + 原子写盘放主线程外（与 LibraryService.mergeFolders 一致）
+            Task.detached(priority: .utility) {
+                cache.save(bookId: bid, items: itemsToCache)
+            }
             chapterError = nil
-            env.chapterCache.save(bookId: book.id, items: items)
+            if items != chapters {
+                chapters = items
+                refreshResumePosition()
+            }
             env.log.append("book.audio id=\(book.id) volumes=\(book.volumeDirs?.count ?? 0) items=\(items.count)")
-            refreshResumePosition()
         } catch {
             guard !Task.isCancelled else { return }
             env.log.append("book.audio failed id=\(book.id) volumes=\(book.volumeDirs?.count ?? 0) error=\(error.localizedDescription)")
@@ -812,34 +833,57 @@ struct BookDetailView: View {
         )
     }
 
-    /// 自动滚动到上次播放 / 正在播放的一集（倒序、折叠时同样准确）：
-    /// 仅首次进入（`.task`）与「定位上次」按钮触发；大列表 LazyVStack 先无动画跳到目标，
-    /// 下一帧再用短动画 `scrollTo(anchor: .center)` 校准一次；命中行触发约 1.8s 脉冲高亮后淡回常驻高亮。
-    private func focusResume(_ proxy: ScrollViewProxy) {
-        refreshResumePosition()
+    /// 进入详情时自动定位：仅目标在列表前 60 行时等一帧后无动画单次滚动；
+    /// 更深的集只脉冲高亮不滚动，避免 1600+ 行 LazyVStack 深层定位造成进入卡顿。
+    /// `resumePosition` 已由 `reloadChapters` / `fetchChapters` 在章节赋值后刷新，这里直接读取。
+    private func focusResumeOnOpen(_ proxy: ScrollViewProxy) {
         guard tab == .chapters, let pos = resumePosition, !chapters.isEmpty else { return }
         let total = chapters.count
         guard pos.index >= 0, pos.index < total else { return }
         let display = displayIndex(forChapter: pos.index, total: total)
-        if collapsed && display >= 6 {
-            collapsed = false
-        }
         let id = scrollId(display: display)
         let pulseKey = rowKey(pos.item)
         highlightedChapterKey = pulseKey
-        Task { @MainActor in
-            // 折叠展开需要一帧布局；第一跳无动画直接定位
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            proxy.scrollTo(id, anchor: .center)
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            withAnimation(.snappy(duration: 0.28)) {
+        if display < 60 {
+            if collapsed && display >= 6 {
+                collapsed = false
+            }
+            // 章节刚赋值，等一帧布局后单次无动画定位（仅浅层，避免大列表深层布局）
+            DispatchQueue.main.async {
                 proxy.scrollTo(id, anchor: .center)
             }
+        }
+        schedulePulseClear(pulseKey)
+    }
+
+    /// 「定位上次」按钮：总是单次无动画滚动到上次播放的一集（折叠时先展开再滚），并脉冲高亮。
+    private func focusResumeManual(_ proxy: ScrollViewProxy) {
+        guard tab == .chapters, let pos = resumePosition, !chapters.isEmpty else { return }
+        let total = chapters.count
+        guard pos.index >= 0, pos.index < total else { return }
+        let display = displayIndex(forChapter: pos.index, total: total)
+        let id = scrollId(display: display)
+        let pulseKey = rowKey(pos.item)
+        highlightedChapterKey = pulseKey
+        if collapsed && display >= 6 {
+            collapsed = false
+            // 折叠展开后等一帧布局，再单次无动画定位
+            DispatchQueue.main.async {
+                proxy.scrollTo(id, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(id, anchor: .center)
+        }
+        schedulePulseClear(pulseKey)
+    }
+
+    /// 命中行触发约 1.8s 脉冲高亮后淡回常驻高亮。
+    private func schedulePulseClear(_ pulseKey: String) {
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_800_000_000)
-            if highlightedChapterKey == pulseKey {
-                withAnimation(.easeInOut(duration: 0.45)) {
-                    highlightedChapterKey = nil
-                }
+            guard highlightedChapterKey == pulseKey else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                highlightedChapterKey = nil
             }
         }
     }

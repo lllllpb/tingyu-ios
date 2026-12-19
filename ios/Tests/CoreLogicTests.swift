@@ -3425,6 +3425,18 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(noFolder.map { $0.name }, ["夸克"])
     }
 
+    func testBottomChromeExtra() {
+        // 迷你条可见（chrome > 0）且页面系统安全区不足 → 补足 chrome 高度
+        XCTAssertEqual(bottomChromeExtra(chrome: 107, safeBottom: 34), 107)
+        XCTAssertEqual(bottomChromeExtra(chrome: 73, safeBottom: 0), 73)
+        // 系统已把 inset 传进 destination（safeBottom >= chrome）→ 不重复叠加
+        XCTAssertEqual(bottomChromeExtra(chrome: 73, safeBottom: 73), 0)
+        XCTAssertEqual(bottomChromeExtra(chrome: 73, safeBottom: 107), 0)
+        // chrome 为 0（迷你条隐藏 / 播放器在顶）→ 恒为 0
+        XCTAssertEqual(bottomChromeExtra(chrome: 0, safeBottom: 0), 0)
+        XCTAssertEqual(bottomChromeExtra(chrome: 0, safeBottom: 34), 0)
+    }
+
     func testQueueRestorePlanFromSnapshotAndProgress() {
         let items = [
             MediaItem(id: "a", name: "第1集.mp3", dir: false, ext: "mp3"),

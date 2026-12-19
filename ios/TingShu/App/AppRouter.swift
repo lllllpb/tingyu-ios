@@ -1,5 +1,19 @@
 import Foundation
+import SwiftUI
 import Combine
+
+/// RootView 底部 chrome（多选条 / 迷你播放条 / 悬浮底栏）实测高度。
+/// NavigationStack 的 safeAreaInset 不会传给 navigationDestination 推入的页面，子页通过该环境值补足底部间距。
+private struct BottomChromeHeightKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var bottomChromeHeight: CGFloat {
+        get { self[BottomChromeHeightKey.self] }
+        set { self[BottomChromeHeightKey.self] = newValue }
+    }
+}
 
 /// 浏览页入口（首页书架 / 来源列表 / 继续收听 跳转用）。
 struct BrowseSeed: Hashable {
