@@ -463,6 +463,7 @@ struct BrowseView: View {
                 // 切目录途中返回的老结果丢弃
                 guard currentCrumb.id == dirId else { return }
                 items = result.items
+                env.log.append("browse.load dir=\(dirId) items=\(result.items.count) visible=\(MediaSorter.browseList(result.items).count)")
                 loading = false
                 if let fresh = result.refreshedBookmark, src.type == .local, fresh != src.bookmark {
                     var updated = src

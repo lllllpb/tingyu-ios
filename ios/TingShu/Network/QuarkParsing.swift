@@ -44,7 +44,11 @@ enum QuarkParsing {
         }
         var items: [MediaItem] = []
         for raw in list {
-            let name = firstNonEmpty(TingShuHTTP.toString(raw["file_name"]), TingShuHTTP.toString(raw["name"]))
+            let name = firstNonEmpty(
+                TingShuHTTP.toString(raw["file_name"]),
+                TingShuHTTP.toString(raw["filename"]),
+                TingShuHTTP.toString(raw["name"])
+            )
             guard !name.isEmpty else { continue }
             let fid = TingShuHTTP.toString(raw["fid"])
             let fileType = TingShuHTTP.toInt(raw["file_type"])
@@ -66,7 +70,10 @@ enum QuarkParsing {
             items.append(MediaItem(id: fid, name: name, dir: isDir, path: "", size: size, mtime: mtime, ext: ext))
         }
         let metadata = dataDict["metadata"] as? [String: Any]
-        let total = TingShuHTTP.toInt(metadata?["_total"])
+        let topMetadata = obj["metadata"] as? [String: Any]
+        let dataTotal = TingShuHTTP.toInt(metadata?["_total"])
+        let topTotal = TingShuHTTP.toInt(topMetadata?["_total"])
+        let total = dataTotal > 0 ? dataTotal : topTotal
         return (items, total)
     }
 

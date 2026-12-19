@@ -45,16 +45,16 @@ final class MediaResolver: @unchecked Sendable {
             if cookie.isEmpty { throw QuarkError.invalidCookie }
             let fid = dirId.isEmpty ? "0" : dirId
             let items = try await quark.listAll(fid: fid, cookie: cookie)
-            return ListResult(items: items, refreshedBookmark: nil)
+            return ListResult(items: MediaSorter.browseSort(items), refreshedBookmark: nil)
         case .webdav:
             let base = Source.normalizeWebDAVBase(source.base ?? "")
             let path = dirId.isEmpty ? "/" : dirId
             let items = try await webdav.list(base: base, user: source.user ?? "", pass: source.pass ?? "", path: path)
-            return ListResult(items: items, refreshedBookmark: nil)
+            return ListResult(items: MediaSorter.browseSort(items), refreshedBookmark: nil)
         case .local:
             guard let bookmark = source.bookmark else { throw LocalFolderClient.LocalError.invalidBookmark }
             let result = try local.list(bookmarkBase64: bookmark, path: dirId.isEmpty ? nil : dirId)
-            return ListResult(items: result.items, refreshedBookmark: result.refreshedBookmark)
+            return ListResult(items: MediaSorter.browseSort(result.items), refreshedBookmark: result.refreshedBookmark)
         }
     }
 
@@ -79,7 +79,37 @@ final class MediaResolver: @unchecked Sendable {
         }
         let dirId = book.dirId == source.id ? "" : book.dirId
         let result = try await listAll(source: source, dirId: dirId)
-        return MediaSorter.audioList(result.items)
+        let direct = MediaSorter.audioList(result.items)
+        if !direct.isEmpty { return direct }
+        // 无 volumeDirs 但本层只有分类子目录（如 第一季/第二季…）：向下 2 层递归收集音频，避免章节空白。
+        // 手动合并书的合成 dirId 不应走到这里（volumeDirs 分支已处理）。
+        guard !book.dirId.hasPrefix("merge-") else { return [] }
+        return try await Self.collectSubdirAudio(from: result.items, maxDepth: 2) { childId in
+            try await self.listAll(source: source, dirId: childId).items
+        }
+    }
+
+    /// 纯逻辑（可注入列目录闭包，便于 Linux 单测）：从当前层条目里的目录开始向下至多 `maxDepth` 层收集音频。
+    /// 跳过 junk/aux 目录，目录按 `browseSort` 顺序遍历，结果最后按 `audioList` 排序。
+    static func collectSubdirAudio(
+        from items: [MediaItem],
+        maxDepth: Int = 2,
+        listChildren: (String) async throws -> [MediaItem]
+    ) async throws -> [MediaItem] {
+        guard maxDepth > 0 else { return [] }
+        let dirs = MediaSorter.browseSort(items.filter {
+            $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
+        })
+        var out: [MediaItem] = []
+        for dir in dirs {
+            let children = try await listChildren(LibraryScanner.childDirId(dir))
+            out.append(contentsOf: MediaSorter.audioList(children))
+            if maxDepth > 1 {
+                let nested = try await collectSubdirAudio(from: children, maxDepth: maxDepth - 1, listChildren: listChildren)
+                out.append(contentsOf: nested)
+            }
+        }
+        return MediaSorter.audioList(out)
     }
 
     /// 分卷书 3 路并发拉取各卷音频（按原卷序返回）。

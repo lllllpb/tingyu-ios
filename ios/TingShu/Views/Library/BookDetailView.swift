@@ -38,6 +38,10 @@ struct BookDetailView: View {
     @State private var showManualScrape = false
     /// 刚打开定位 / 点击「定位上次」时短暂强调脉冲的行（约 1.8s 后淡回常驻高亮）
     @State private var highlightedChapterKey: String?
+    /// 文件页实时目录列表（书没有 volumeDirs 或卷未收录时兜底展示点得开的子目录）
+    @State private var fileLiveDirs: [MediaItem] = []
+    @State private var fileLiveLoading = false
+    @State private var fileLiveError: String?
 
     /// 不直接观察播放器：避免 0.5s `state.pos` 刷新重算整页；播放状态交给轻量行视图 / 主按钮子视图观察。
     private var player: AudioPlayerController { env.player }
@@ -512,8 +516,94 @@ struct BookDetailView: View {
 
     // MARK: - 文件
 
+    private struct FileDirEntry: Identifiable {
+        let id: String
+        let name: String
+        let dirId: String
+        let dirPath: String
+        let detail: String
+    }
+
+    /// 卷行 + 实时子目录行合并去重（卷优先）。
+    private func fileDirEntries(_ book: Book) -> [FileDirEntry] {
+        var seen = Set<String>()
+        var rows: [FileDirEntry] = []
+        func norm(_ dirId: String) -> String {
+            LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(dirId, sourceId: book.sourceId))
+        }
+        if let volumes = book.volumeDirs {
+            for (idx, v) in volumes.enumerated() {
+                let key = norm(v.dirId)
+                guard seen.insert(key).inserted else { continue }
+                let path = v.dirPath.isEmpty
+                    ? LibraryScanner.childDirPath(parent: book.dirPath, childName: v.name)
+                    : v.dirPath
+                rows.append(FileDirEntry(
+                    id: "v|\(idx)|\(key)",
+                    name: v.name,
+                    dirId: v.dirId,
+                    dirPath: path,
+                    detail: "\(path) · \(v.trackCount) 集"
+                ))
+            }
+        }
+        let live = MediaSorter.browseSort(fileLiveDirs.filter {
+            $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
+        })
+        for item in live {
+            let raw = LibraryScanner.childDirId(item)
+            let key = norm(raw)
+            guard seen.insert(key).inserted else { continue }
+            let path = item.path.isEmpty
+                ? LibraryScanner.childDirPath(parent: book.dirPath, childName: item.name)
+                : item.path
+            rows.append(FileDirEntry(
+                id: "l|\(key)",
+                name: item.name,
+                dirId: raw,
+                dirPath: path,
+                detail: path
+            ))
+        }
+        return rows
+    }
+
+    private func loadFileLiveDirs(_ book: Book) async {
+        fileLiveError = nil
+        if book.dirId.hasPrefix("merge-") {
+            fileLiveDirs = []
+            fileLiveLoading = false
+            return
+        }
+        guard let source = store.source(id: book.sourceId) else {
+            fileLiveDirs = []
+            fileLiveLoading = false
+            return
+        }
+        fileLiveLoading = true
+        let dirId = book.dirId == source.id ? "" : book.dirId
+        do {
+            let result = try await env.resolver.listAll(source: source, dirId: dirId)
+            guard !Task.isCancelled else { return }
+            let dirs = result.items.filter {
+                $0.dir && !LibraryScanner.isJunkDirectory($0.name) && !LibraryScanner.isAuxiliaryDirectoryName($0.name)
+            }
+            fileLiveDirs = dirs
+            fileLiveError = nil
+            env.log.append("book.files liveDirs=\(dirs.count) book=\(book.id) dir=\(dirId)")
+        } catch {
+            guard !Task.isCancelled else { return }
+            fileLiveDirs = []
+            fileLiveError = error.localizedDescription
+            env.log.append("book.files failed book=\(book.id) dir=\(dirId) error=\(error.localizedDescription)")
+        }
+        fileLiveLoading = false
+    }
+
     private func filesTab(_ book: Book, _ p: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let rows = fileDirEntries(book)
+        let isMerge = book.dirId.hasPrefix("merge-")
+        return VStack(alignment: .leading, spacing: 10) {
             Text("目录结构")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(p.text3)
@@ -525,22 +615,62 @@ struct BookDetailView: View {
                     detail: "\(book.dirPath.isEmpty ? "书库目录" : book.dirPath) · \(book.trackCount) 集",
                     p: p
                 )
-                if let volumes = book.volumeDirs, !volumes.isEmpty {
-                    ForEach(Array(volumes.enumerated()), id: \.offset) { entry in
+                if fileLiveLoading && rows.isEmpty && !isMerge {
+                    Divider().overlay(p.line).padding(.leading, 40)
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.7)
+                        Text("正在读取子目录…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.text3)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+                ForEach(rows) { entry in
+                    Divider().overlay(p.line).padding(.leading, 40)
+                    Button {
+                        openBrowseDir(book, dirId: entry.dirId, dirPath: entry.dirPath, name: entry.name)
+                    } label: {
+                        fileRow(
+                            icon: "folder",
+                            title: entry.name,
+                            detail: entry.detail,
+                            p: p,
+                            showsChevron: true
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("在网盘浏览页打开 \(entry.name)")
+                }
+                if !fileLiveLoading && !isMerge {
+                    if let fileLiveError {
                         Divider().overlay(p.line).padding(.leading, 40)
-                        Button {
-                            openBrowseVolume(book, volume: entry.element)
-                        } label: {
-                            fileRow(
-                                icon: "folder",
-                                title: entry.element.name,
-                                detail: "\(entry.element.dirPath) · \(entry.element.trackCount) 集",
-                                p: p,
-                                showsChevron: true
-                            )
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(p.err)
+                            Text("读取子目录失败：\(fileLiveError)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.err)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("在网盘浏览页打开 \(entry.element.name)")
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    } else if rows.isEmpty {
+                        Divider().overlay(p.line).padding(.leading, 40)
+                        HStack(spacing: 8) {
+                            Image(systemName: "tray")
+                                .font(.system(size: 11))
+                                .foregroundStyle(p.text3)
+                            Text("这个目录里没有子目录")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.text3)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                     }
                 }
             }
@@ -558,6 +688,9 @@ struct BookDetailView: View {
                     .background(Capsule().fill(p.accent))
             }
             .buttonStyle(.plain)
+        }
+        .task(id: "\(book.id)|\(book.dirId)") {
+            await loadFileLiveDirs(book)
         }
     }
 
@@ -589,15 +722,19 @@ struct BookDetailView: View {
         .contentShape(Rectangle())
     }
 
-    /// 文件页卷目录行 → 打开网盘浏览到该卷目录（含 0 集的空卷，便于确认目录内容 / 手动处理）。
-    private func openBrowseVolume(_ book: Book, volume: BookVolume) {
-        let dirId = volume.dirId == book.sourceId ? "" : volume.dirId
+    private func openBrowseDir(_ book: Book, dirId rawDirId: String, dirPath: String, name: String) {
+        let dirId = rawDirId == book.sourceId ? "" : rawDirId
         router.openBrowse(BrowseSeed(
             srcId: book.sourceId,
             dirId: dirId,
-            dirPath: volume.dirPath,
-            folder: volume.name
+            dirPath: dirPath,
+            folder: name
         ))
+    }
+
+    /// 文件页卷目录行 → 打开网盘浏览到该卷目录（含 0 集的空卷，便于确认目录内容 / 手动处理）。
+    private func openBrowseVolume(_ book: Book, volume: BookVolume) {
+        openBrowseDir(book, dirId: volume.dirId, dirPath: volume.dirPath, name: volume.name)
     }
 
     // MARK: - 章节加载（缓存秒开 + SWR）
@@ -814,13 +951,21 @@ struct BookDetailView: View {
 
     private func openBrowse(_ book: Book) {
         guard let source = store.source(id: book.sourceId) else { return }
+        // 手动合并书的 dirId 是合成值（merge-…），不能直接传给夸克；打开首个卷目录兜底。
+        if book.dirId.hasPrefix("merge-"), let first = book.volumeDirs?.first {
+            let path = first.dirPath.isEmpty
+                ? LibraryScanner.childDirPath(parent: book.dirPath, childName: first.name)
+                : first.dirPath
+            openBrowseDir(book, dirId: first.dirId, dirPath: path, name: first.name)
+            return
+        }
         let dirId = book.dirId == source.id ? "" : book.dirId
-        router.openBrowse(BrowseSeed(
-            srcId: book.sourceId,
+        openBrowseDir(
+            book,
             dirId: dirId,
             dirPath: book.dirPath,
-            folder: book.folderName.isEmpty ? book.displayTitle : book.folderName
-        ))
+            name: book.folderName.isEmpty ? book.displayTitle : book.folderName
+        )
     }
 
     private func removeBook(_ book: Book) {

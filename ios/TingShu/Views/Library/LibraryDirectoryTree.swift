@@ -14,6 +14,8 @@ struct FolderMergeRequest: Identifiable {
 final class LibraryTreeModel: ObservableObject {
     @Published var expanded: Set<String> = []
     @Published var children: [String: [MediaItem]] = [:]
+    /// 每个节点目录的直接音频数（用于区分「空目录」和「无子目录但含音频」）。
+    @Published var audioCounts: [String: Int] = [:]
     @Published var loading: Set<String> = []
     @Published var errors: [String: String] = [:]
     @Published var selecting = false
@@ -40,7 +42,7 @@ final class LibraryTreeModel: ObservableObject {
         if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
     }
 
-    func toggleRoot(source: Source, root: LibraryRoot, resolver: MediaResolver) {
+    func toggleRoot(source: Source, root: LibraryRoot, resolver: MediaResolver, log: DiagnosticLog? = nil) {
         let key = Self.rootKey(sourceId: source.id, rootId: root.id)
         if expanded.contains(key) {
             expanded.remove(key)
@@ -48,21 +50,21 @@ final class LibraryTreeModel: ObservableObject {
         }
         expanded.insert(key)
         let dirId = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(root.dirId, sourceId: source.id))
-        loadChildren(source: source, dirId: dirId, resolver: resolver)
+        loadChildren(source: source, dirId: dirId, resolver: resolver, log: log)
     }
 
-    func toggleDir(source: Source, dirId: String, resolver: MediaResolver) {
+    func toggleDir(source: Source, dirId: String, resolver: MediaResolver, log: DiagnosticLog? = nil) {
         let key = Self.nodeKey(sourceId: source.id, dirId: dirId)
         if expanded.contains(key) {
             expanded.remove(key)
             return
         }
         expanded.insert(key)
-        loadChildren(source: source, dirId: dirId, resolver: resolver)
+        loadChildren(source: source, dirId: dirId, resolver: resolver, log: log)
     }
 
-    /// 展开时懒加载子目录（只取目录；音频不出现在树里）。
-    func loadChildren(source: Source, dirId: String, resolver: MediaResolver, force: Bool = false) {
+    /// 展开时懒加载子目录（只取目录；音频不出现在树里，但记录数量用于空目录提示）。
+    func loadChildren(source: Source, dirId: String, resolver: MediaResolver, force: Bool = false, log: DiagnosticLog? = nil) {
         let key = Self.nodeKey(sourceId: source.id, dirId: dirId)
         if !force, children[key] != nil { return }
         if loading.contains(key) { return }
@@ -72,7 +74,10 @@ final class LibraryTreeModel: ObservableObject {
             do {
                 let result = try await resolver.listAll(source: source, dirId: dirId)
                 let dirs = MediaSorter.browseSort(result.items.filter { $0.dir })
+                let audio = LibraryTreeSummary.audioCount(in: result.items)
                 self?.children[key] = dirs
+                self?.audioCounts[key] = audio
+                log?.append("tree.load dir=\(dirId) dirs=\(dirs.count) audio=\(audio)")
             } catch {
                 self?.errors[key] = error.localizedDescription
             }
@@ -242,7 +247,7 @@ struct LibraryDirectoryTree: View {
         }
         let dirs = tree.children[key] ?? []
         if dirs.isEmpty {
-            out.append(Row(id: "empty|\(key)", depth: depth, kind: .hint("无子目录")))
+            out.append(Row(id: "empty|\(key)", depth: depth, kind: .hint(LibraryTreeSummary.emptyHint(audioCount: tree.audioCounts[key] ?? 0))))
             return
         }
         for item in dirs {
@@ -294,7 +299,7 @@ struct LibraryDirectoryTree: View {
         case .root(let source, let root):
             let open = tree.isExpanded(LibraryTreeModel.rootKey(sourceId: source.id, rootId: root.id))
             Button {
-                tree.toggleRoot(source: source, root: root, resolver: env.resolver)
+                tree.toggleRoot(source: source, root: root, resolver: env.resolver, log: env.log)
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: open ? "chevron.down" : "chevron.right")
@@ -366,7 +371,7 @@ struct LibraryDirectoryTree: View {
         let badge = badgeText(sourceId: source.id, item: item)
         return HStack(spacing: 6) {
             Button {
-                tree.toggleDir(source: source, dirId: dirId, resolver: env.resolver)
+                tree.toggleDir(source: source, dirId: dirId, resolver: env.resolver, log: env.log)
             } label: {
                 Image(systemName: open ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .bold))
@@ -383,7 +388,7 @@ struct LibraryDirectoryTree: View {
                         env.toasts.show("一次只能合并同一来源下的目录")
                     }
                 } else {
-                    tree.toggleDir(source: source, dirId: dirId, resolver: env.resolver)
+                    tree.toggleDir(source: source, dirId: dirId, resolver: env.resolver, log: env.log)
                 }
             } label: {
                 HStack(spacing: 8) {

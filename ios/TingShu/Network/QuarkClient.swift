@@ -107,20 +107,60 @@ final class QuarkClient {
 
     // MARK: - 列表
 
-    func list(fid: String, cookie: String, page: Int = 1, size: Int = 200) async throws -> (items: [MediaItem], total: Int) {
-        let safePage = max(1, page)
-        let safeSize = max(1, min(200, size))
-        let query: [(String, String)] = [
+    /// `/file/sort` 查询参数（纯逻辑，可单测）。`retry` 用于默认参数返回空列表时的补拉：
+    /// 带 `_fetch_sub_dirs=1` + `fetch_all_file=1` 再取一次，排序始终 `file_type:asc,file_name:asc`。
+    static func listQuery(fid: String, page: Int, size: Int, retry: Bool = false) -> [(String, String)] {
+        var query: [(String, String)] = [
             ("pr", "ucpro"),
             ("fr", "pc"),
             ("uc_param_str", ""),
             ("pdir_fid", fid.isEmpty ? "0" : fid),
-            ("_page", "\(safePage)"),
-            ("_size", "\(safeSize)"),
+            ("_page", "\(page)"),
+            ("_size", "\(size)"),
             ("_fetch_total", "1"),
-            ("_fetch_sub_dirs", "0"),
+            ("_fetch_sub_dirs", retry ? "1" : "0"),
             ("_sort", "file_type:asc,file_name:asc")
         ]
+        if retry { query.append(("fetch_all_file", "1")) }
+        return query
+    }
+
+    /// 空列表补拉结果合并（纯逻辑）：首次非空直接用；首次为空用补拉结果（补拉 total 无效时沿用首次）；都为空保留首次 total。
+    static func mergeEmptyRetry(
+        initial: (items: [MediaItem], total: Int),
+        retry: (items: [MediaItem], total: Int)
+    ) -> (items: [MediaItem], total: Int) {
+        if !initial.items.isEmpty { return initial }
+        if !retry.items.isEmpty {
+            return (retry.items, retry.total > 0 ? retry.total : initial.total)
+        }
+        return (initial.items, initial.total > 0 ? initial.total : retry.total)
+    }
+
+    func list(fid: String, cookie: String, page: Int = 1, size: Int = 200) async throws -> (items: [MediaItem], total: Int) {
+        let safePage = max(1, page)
+        let safeSize = max(1, min(200, size))
+        var parsed = try await listOnce(fid: fid, cookie: cookie, page: safePage, size: safeSize, retry: false)
+        let wasEmpty = parsed.items.isEmpty
+        if wasEmpty {
+            log?.append("quark.list retry_empty fid=\(fid) page=\(safePage) total=\(parsed.total)")
+            do {
+                let retried = try await listOnce(fid: fid, cookie: cookie, page: safePage, size: safeSize, retry: true)
+                parsed = Self.mergeEmptyRetry(initial: parsed, retry: retried)
+            } catch let error as QuarkError where error == .invalidCookie {
+                throw error
+            } catch {
+                // 补拉失败不覆盖首次成功结果，保留空列表继续走上层提示
+            }
+        }
+        let sorted = MediaSorter.browseSort(parsed.items)
+        log?.append("quark.list fid=\(fid) page=\(safePage) items=\(sorted.count) dirs=\(sorted.filter { $0.dir }.count) total=\(parsed.total) retry=\(wasEmpty ? 1 : 0)")
+        return (sorted, parsed.total)
+    }
+
+    /// 单次 `/file/sort` 请求（4 host 轮询）；空列表补拉由 `list` 负责。
+    private func listOnce(fid: String, cookie: String, page: Int, size: Int, retry: Bool) async throws -> (items: [MediaItem], total: Int) {
+        let query = Self.listQuery(fid: fid, page: page, size: size, retry: retry)
         var lastError: QuarkError = .network("无法连接")
         for host in Self.hosts {
             guard let url = makeURL(host: host, path: "/file/sort", query: query) else { continue }
@@ -143,16 +183,21 @@ final class QuarkClient {
 
     /// 夸克根/目录全量：200 条一页，最多翻 100 页（Api.listAll）。
     /// 阶段 E：第一页拿到 `total > 200` 后 4 路并发拉取其余页并按页序合并；`total <= 0` 保留原串行翻页。
+    /// 返回前统一按文件名自然顺序（目录在前）排序，避免服务端「综合排序」透传到展示。
     func listAll(fid: String, cookie: String) async throws -> [MediaItem] {
         let pageSize = 200
         let first = try await list(fid: fid, cookie: cookie, page: 1, size: pageSize)
+        let raw: [MediaItem]
         switch QuarkPagePlanner.plan(total: first.total, pageSize: pageSize, firstCount: first.items.count) {
         case .none:
-            return first.items
+            raw = first.items
         case .concurrent(let pages):
-            guard let totalPages = pages.last else { return first.items }
-            let results = try await listPagesConcurrently(fid: fid, cookie: cookie, pages: pages, size: pageSize)
-            return QuarkPagePlanner.merge(pageSize: pageSize, first: first.items, pages: results, totalPages: totalPages)
+            if let totalPages = pages.last {
+                let results = try await listPagesConcurrently(fid: fid, cookie: cookie, pages: pages, size: pageSize)
+                raw = QuarkPagePlanner.merge(pageSize: pageSize, first: first.items, pages: results, totalPages: totalPages)
+            } else {
+                raw = first.items
+            }
         case .serial:
             var all = first.items
             for page in 2...QuarkPagePlanner.maxPages {
@@ -161,8 +206,9 @@ final class QuarkClient {
                 all.append(contentsOf: result.items)
                 if result.items.count < pageSize { break }
             }
-            return all
+            raw = all
         }
+        return MediaSorter.browseSort(raw)
     }
 
     /// 并发拉取指定页（最多 4 路）；结果按页码返回，由 `QuarkPagePlanner.merge` 还原页序。

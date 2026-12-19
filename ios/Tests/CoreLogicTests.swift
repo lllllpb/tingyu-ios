@@ -3186,4 +3186,112 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(FolderMergePaths.parentPath(of: "a"), "")
     }
 
+
+    // MARK: - 文件目录空白修复：列表重试/排序/递归兜底/目录树摘要
+
+    func testQuarkListQueryRetryParamsAndFilenameSort() {
+        let first = Dictionary(uniqueKeysWithValues: QuarkClient.listQuery(fid: "d1", page: 1, size: 200))
+        XCTAssertEqual(first["pdir_fid"], "d1")
+        XCTAssertEqual(first["_fetch_sub_dirs"], "0")
+        XCTAssertEqual(first["_sort"], "file_type:asc,file_name:asc")
+        XCTAssertNil(first["fetch_all_file"])
+
+        let retry = Dictionary(uniqueKeysWithValues: QuarkClient.listQuery(fid: "d1", page: 2, size: 50, retry: true))
+        XCTAssertEqual(retry["pdir_fid"], "d1")
+        XCTAssertEqual(retry["_page"], "2")
+        XCTAssertEqual(retry["_size"], "50")
+        XCTAssertEqual(retry["_fetch_sub_dirs"], "1")
+        XCTAssertEqual(retry["fetch_all_file"], "1")
+        XCTAssertEqual(retry["_sort"], "file_type:asc,file_name:asc")
+    }
+
+    func testMergeEmptyRetryUsesRetryOnlyWhenFirstEmpty() {
+        let a = MediaItem(id: "a", name: "a.mp3", dir: false, ext: "mp3")
+        let b = MediaItem(id: "b", name: "b.mp3", dir: false, ext: "mp3")
+
+        let firstEmpty = QuarkClient.mergeEmptyRetry(initial: ([], 0), retry: ([b], 7))
+        XCTAssertEqual(firstEmpty.items.map { $0.id }, ["b"])
+        XCTAssertEqual(firstEmpty.total, 7)
+
+        let firstNonEmpty = QuarkClient.mergeEmptyRetry(initial: ([a], 1), retry: ([b], 7))
+        XCTAssertEqual(firstNonEmpty.items.map { $0.id }, ["a"])
+        XCTAssertEqual(firstNonEmpty.total, 1)
+
+        let bothEmptyKeepsInitialTotal = QuarkClient.mergeEmptyRetry(initial: ([], 3), retry: ([], 0))
+        XCTAssertTrue(bothEmptyKeepsInitialTotal.items.isEmpty)
+        XCTAssertEqual(bothEmptyKeepsInitialTotal.total, 3)
+
+        let retryTotalFallback = QuarkClient.mergeEmptyRetry(initial: ([], 0), retry: ([], 9))
+        XCTAssertEqual(retryTotalFallback.total, 9)
+    }
+
+    func testParseListFilenameAliasesAndTopLevelMetadata() {
+        let json = """
+        {"status":200,"code":0,"metadata":{"_total":5},"data":{"list":[
+          {"filename":"甲.mp3","fid":"f1","file_type":1,"size":10},
+          {"name":"子目录","fid":"d1","file_type":0},
+          {"file_name":"乙.flac","fid":"f2","file_type":1,"size":20}
+        ]}}
+        """
+        let parsed = QuarkParsing.parseList(Data(json.utf8))
+        XCTAssertEqual(parsed?.items.map { $0.name }, ["甲.mp3", "子目录", "乙.flac"])
+        XCTAssertEqual(parsed?.items.map { $0.dir }, [false, true, false])
+        XCTAssertEqual(parsed?.total, 5)
+
+        let nested = """
+        {"status":200,"metadata":{"_total":5},"data":{"metadata":{"_total":8},"list":[]}}
+        """
+        XCTAssertEqual(QuarkParsing.parseList(Data(nested.utf8))?.total, 8)
+    }
+
+    func testMediaResolverCollectSubdirAudioDepthJunkAndSort() async throws {
+        let root = [
+            MediaItem(id: "d2", name: "第二季", dir: true),
+            MediaItem(id: "d1", name: "第一季", dir: true),
+            MediaItem(id: "junk", name: "$RECYCLE.BIN", dir: true),
+            MediaItem(id: "aux", name: "封面", dir: true),
+            MediaItem(id: "root", name: "根目录.mp3", dir: false, ext: "mp3")
+        ]
+        let responses: [String: [MediaItem]] = [
+            "d1": [
+                MediaItem(id: "a10", name: "第10集.mp3", dir: false, ext: "mp3"),
+                MediaItem(id: "b1dir", name: "花絮", dir: true)
+            ],
+            "b1dir": [
+                MediaItem(id: "b1", name: "花絮1.m4a", dir: false, ext: "m4a"),
+                MediaItem(id: "deepdir", name: "更深", dir: true)
+            ],
+            "deepdir": [MediaItem(id: "deep", name: "不应读取.mp3", dir: false, ext: "mp3")],
+            "d2": [
+                MediaItem(id: "c2", name: "第2集.mp3", dir: false, ext: "mp3")
+            ],
+            "junk": [MediaItem(id: "j", name: "垃圾.mp3", dir: false, ext: "mp3")],
+            "aux": [MediaItem(id: "x", name: "封面文字.mp3", dir: false, ext: "mp3")]
+        ]
+        let audio = try await MediaResolver.collectSubdirAudio(from: root, maxDepth: 2) { id in
+            responses[id] ?? []
+        }
+        XCTAssertEqual(Set(audio.map { $0.id }), Set(["a10", "b1", "c2"]))
+        XCTAssertEqual(audio, MediaSorter.audioList(audio))
+        XCTAssertTrue(audio.allSatisfy { !$0.dir })
+
+        let none = try await MediaResolver.collectSubdirAudio(from: root, maxDepth: 0) { _ in
+            responses["d1"] ?? []
+        }
+        XCTAssertTrue(none.isEmpty)
+    }
+
+    func testLibraryTreeSummaryAudioCountAndEmptyHint() {
+        let items = [
+            MediaItem(id: "d", name: "子目录", dir: true),
+            MediaItem(id: "a", name: "a.mp3", dir: false, ext: "mp3"),
+            MediaItem(id: "b", name: "b.wma", dir: false, ext: "wma"),
+            MediaItem(id: "c", name: "c.jpg", dir: false, ext: "jpg"),
+            MediaItem(id: "e", name: "e", dir: false, ext: "")
+        ]
+        XCTAssertEqual(LibraryTreeSummary.audioCount(in: items), 2)
+        XCTAssertEqual(LibraryTreeSummary.emptyHint(audioCount: 0), "空目录")
+        XCTAssertEqual(LibraryTreeSummary.emptyHint(audioCount: 5), "无子目录 · 含 5 个音频，去浏览页查看")
+    }
+
 }
