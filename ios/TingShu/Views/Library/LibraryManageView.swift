@@ -16,7 +16,6 @@ struct LibraryManageView: View {
     @State private var showBackup = false
     @State private var showDiagnostics = false
     @State private var pendingDeleteRoot: LibraryRoot?
-    @StateObject private var tree = LibraryTreeModel()
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -29,10 +28,9 @@ struct LibraryManageView: View {
                         progressCard(p)
                     }
                     rootsSection(p)
-                    LibraryDirectoryTree(tree: tree)
                     sourcesSection(p)
                     toolsSection(p)
-                    Text("书库目录自动递归找书：目录内直接含音频即收拢为 1 本；目录树或浏览页「多选合并」可把几个子目录（各季/各卷）合成一本并起名刮削，书籍详情可手动刮削 / 拆分合并")
+                    Text("书库目录自动递归找书：目录内直接含音频即收拢为 1 本；浏览页「多选」可把几个子目录（各季/各卷）合成一本并起名刮削，书籍详情可手动刮削 / 拆分合并")
                         .font(.system(size: 11.5))
                         .foregroundStyle(p.text3)
                         .frame(maxWidth: .infinity, alignment: .center)

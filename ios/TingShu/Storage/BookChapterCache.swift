@@ -9,7 +9,7 @@ struct BookChapterCacheEntry: Codable, Equatable {
 /// 阶段 E：章节列表磁盘缓存 `Caches/TingShu/chapters/<md5(bookId)[:16]>.json`
 /// - 扫库 / 单本入库时顺手落盘 → 首次点开 0ms 秒开；
 /// - 10 分钟新鲜期内不再后台拉取（SWR），过期先展示旧缓存再后台静默刷新。
-final class BookChapterCache {
+final class BookChapterCache: @unchecked Sendable {
     let root: URL
     let freshSeconds: TimeInterval
 

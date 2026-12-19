@@ -33,10 +33,6 @@ struct HomeView: View {
     @State private var rescrapeQuery: String = ""
     @State private var showRescrapeAlert = false
     @State private var customCoverBook: Book?
-    @State private var selection = ShelfSelectionState()
-    @State private var showRemoveConfirm = false
-    @State private var showShelfMerge = false
-    @State private var shelfMergePlan: ShelfMergePlan?
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -67,35 +63,10 @@ struct HomeView: View {
                 .padding(.bottom, 24)
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if selection.isSelecting {
-                selectionBar(p)
-            }
-        }
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $customCoverBook) { target in
             CustomCoverSheet(book: target)
                 .environmentObject(env)
-        }
-        .sheet(isPresented: $showShelfMerge, onDismiss: { shelfMergePlan = nil }) {
-            if let plan = shelfMergePlan {
-                FolderMergeSheet(
-                    sourceId: plan.sourceId,
-                    parentPath: plan.parentPath,
-                    parentName: plan.parentName,
-                    selections: plan.selections,
-                    parentDirId: plan.parentDirId,
-                    onMerged: { selection.exit() }
-                )
-                .environmentObject(env)
-                .environmentObject(store)
-            }
-        }
-        .alert("移出书架？", isPresented: $showRemoveConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("移出", role: .destructive) { removeSelectedBooks() }
-        } message: {
-            Text("将选中的 \(selection.count) 本书移出书架，不改动网盘文件和书库目录。")
         }
         .alert("改名重刮", isPresented: $showRescrapeAlert) {
             TextField("书名", text: $rescrapeQuery)
@@ -129,7 +100,7 @@ struct HomeView: View {
                     .foregroundStyle(p.text3)
             }
             Spacer(minLength: 0)
-            iconButton(systemName: selection.isSelecting ? "checkmark.circle.fill" : "checkmark.circle", palette: p, hint: selection.isSelecting ? "退出多选" : "多选书籍") {
+            iconButton(systemName: router.shelfSelection.isSelecting ? "checkmark.circle.fill" : "checkmark.circle", palette: p, hint: router.shelfSelection.isSelecting ? "退出多选" : "多选书籍") {
                 toggleSelectionMode()
             }
             iconButton(systemName: scheme == .dark ? "sun.max" : "moon", palette: p, hint: "切换深色模式") {
@@ -442,18 +413,18 @@ struct HomeView: View {
                                         subtitle: subtitle(for: book),
                                         progress: progressRatio(for: book),
                                         palette: p,
-                                        selecting: selection.isSelecting,
-                                        selected: selection.isSelected(book.id),
+                                        selecting: router.shelfSelection.isSelecting,
+                                        selected: router.shelfSelection.isSelected(book.id),
                                         onOpen: {
-                                            if selection.isSelecting {
-                                                selection.toggle(bookId: book.id)
+                                            if router.shelfSelection.isSelecting {
+                                                router.shelfSelection.toggle(bookId: book.id)
                                             } else {
                                                 openBook(book)
                                             }
                                         },
                                         onSelect: {
-                                            if !selection.isSelecting { selection.enter() }
-                                            selection.toggle(bookId: book.id)
+                                            if !router.shelfSelection.isSelecting { router.shelfSelection.enter() }
+                                            router.shelfSelection.toggle(bookId: book.id)
                                         },
                                         onRenameRescrape: { beginRescrape(book) },
                                         onCustomCover: { customCoverBook = book },
@@ -589,82 +560,11 @@ struct HomeView: View {
     // MARK: - 书架多选
 
     private func toggleSelectionMode() {
-        if selection.isSelecting {
-            selection.exit()
+        if router.shelfSelection.isSelecting {
+            router.shelfSelection.exit()
         } else {
-            selection.enter()
+            router.shelfSelection.enter()
         }
-    }
-
-    private func scrapeSelected() {
-        let books = selection.selectedBooks(in: store.books)
-        guard !books.isEmpty else { return }
-        for book in books {
-            env.library.rescrape(bookId: book.id)
-        }
-        env.toasts.show("正在重新刮削 \(books.count) 本…")
-        selection.exit()
-    }
-
-    private func removeSelectedBooks() {
-        let count = selection.count
-        let ids = selection.selectedIds
-        guard !ids.isEmpty else { return }
-        for id in ids { store.removeBook(id: id) }
-        env.toasts.show("已移出书架 \(count) 本（不改动网盘文件）")
-        selection.exit()
-    }
-
-    private func beginShelfMerge() {
-        guard let plan = ShelfMergePlan.build(books: store.books, selectedIds: selection.selectedIds) else {
-            env.toasts.show("请选择同一来源下至少 2 本可合并的书")
-            return
-        }
-        shelfMergePlan = plan
-        showShelfMerge = true
-    }
-
-    private func selectionBar(_ p: ThemePalette) -> some View {
-        HStack(spacing: 8) {
-            Text("已选 \(selection.count) 本")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(p.text2)
-            Spacer(minLength: 0)
-            selectionAction("刮削", icon: "sparkles", palette: p, enabled: selection.canScrape, primary: false) {
-                scrapeSelected()
-            }
-            selectionAction("移出书架", icon: "trash", palette: p, enabled: selection.canRemove, primary: false) {
-                showRemoveConfirm = true
-            }
-            selectionAction("合并刮削", icon: "rectangle.stack.badge.plus", palette: p, enabled: selection.canMerge, primary: true) {
-                beginShelfMerge()
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-        .padding(.horizontal, 14)
-        .padding(.bottom, 8)
-    }
-
-    private func selectionAction(_ title: String, icon: String, palette p: ThemePalette, enabled: Bool, primary: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundStyle(primary ? p.onAccent : p.accent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Capsule().fill(primary ? p.accent : p.accentTint))
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.45)
-        .accessibilityLabel(title)
     }
 }
 

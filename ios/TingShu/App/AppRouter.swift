@@ -25,6 +25,8 @@ final class AppRouter: ObservableObject {
     @Published var path: [AppRoute] = []
     /// 底部 Tab：0 = 书架，1 = 书库
     @Published var selectedTab: Int = 0
+    /// 书架多选状态：书架页与 RootView 底部操作条共用（底部条统一由 RootView 承载，避免嵌套 safeAreaInset 互相遮挡）。
+    @Published var shelfSelection = ShelfSelectionState()
 
     var isPlayerOnTop: Bool { path.last == .player }
 

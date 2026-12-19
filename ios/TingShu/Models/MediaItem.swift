@@ -35,18 +35,6 @@ enum AudioExt {
     }
 }
 
-/// 书库目录树节点的纯逻辑摘要（无 SwiftUI 依赖，可 Linux 单测）。
-enum LibraryTreeSummary {
-    /// 目录直接子条目里的音频数（不含目录）。
-    static func audioCount(in items: [MediaItem]) -> Int {
-        items.filter { !$0.dir && AudioExt.isAudio($0.ext) }.count
-    }
-
-    /// 树节点无子目录时的提示文案：区分「空目录」与「无子目录但含音频」。
-    static func emptyHint(audioCount: Int) -> String {
-        audioCount > 0 ? "无子目录 · 含 \(audioCount) 个音频，去浏览页查看" : "空目录"
-    }
-}
 
 /// 列表条目：夸克 / WebDAV / 本地三种来源统一成同一形状。
 struct MediaItem: Codable, Hashable, Identifiable {

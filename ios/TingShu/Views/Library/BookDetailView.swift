@@ -219,15 +219,7 @@ struct BookDetailView: View {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .strokeBorder(p.line, lineWidth: 1)
                 )
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(p.text)
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(p.card))
-                        .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
-                        .padding(8)
-                }
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("自定义封面")
@@ -452,6 +444,7 @@ struct BookDetailView: View {
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(p.card))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(p.line, lineWidth: 1))
                 .shadow(color: p.shadowSoft, radius: 10, x: 0, y: 4)
 
@@ -754,16 +747,22 @@ struct BookDetailView: View {
             chaptersLoading = false
             return
         }
-        // 1) 缓存优先：扫库/上次加载落盘的章节直接展示（0ms 秒开）
-        if !forceRefresh, let cached = env.chapterCache.load(bookId: bookId) {
-            chapters = cached.items
-            chaptersLoading = false
-            chapterError = nil
-            refreshResumePosition()
-            if cached.fresh { return }
-            // 超过 10 分钟新鲜期：先展示旧缓存，再后台静默拉取（SWR）
-            await fetchChapters(book: book, source: source, silent: true)
-            return
+        // 1) 缓存优先：读盘 + JSON 解码放到主线程外，避免进详情页瞬间卡顿
+        if !forceRefresh {
+            let cache = env.chapterCache
+            let bid = bookId
+            let cached = await Task.detached(priority: .userInitiated) { cache.load(bookId: bid) }.value
+            guard !Task.isCancelled, store.book(id: bookId)?.id == book.id else { return }
+            if let cached {
+                chapters = cached.items
+                chaptersLoading = false
+                chapterError = nil
+                refreshResumePosition()
+                if cached.fresh { return }
+                // 超过 10 分钟新鲜期：先展示旧缓存，再后台静默拉取（SWR）
+                await fetchChapters(book: book, source: source, silent: true)
+                return
+            }
         }
         // 2) 无缓存 / 手动刷新：正常拉取
         chapterError = nil
@@ -1058,8 +1057,6 @@ private struct ChapterRowView: View {
 
     @EnvironmentObject private var player: AudioPlayerController
 
-    private let rowShape = RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous)
-
     var body: some View {
         let playing = isPlaying
         let selected = isResume || playing
@@ -1087,7 +1084,7 @@ private struct ChapterRowView: View {
             .padding(.vertical, 9)
             .frame(minHeight: 58)
             .background(
-                rowShape
+                Rectangle()
                     .fill(selected ? palette.accentTint2 : Color.clear)
             )
             .overlay(alignment: .leading) {
@@ -1099,7 +1096,7 @@ private struct ChapterRowView: View {
                 }
             }
             .overlay {
-                rowShape
+                Rectangle()
                     .strokeBorder(
                         palette.accent.opacity(isPulsing ? 1 : (selected ? 0.55 : 0)),
                         lineWidth: isPulsing ? 2 : 1.5

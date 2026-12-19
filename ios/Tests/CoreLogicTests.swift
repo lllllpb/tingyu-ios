@@ -3281,19 +3281,6 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(none.isEmpty)
     }
 
-    func testLibraryTreeSummaryAudioCountAndEmptyHint() {
-        let items = [
-            MediaItem(id: "d", name: "子目录", dir: true),
-            MediaItem(id: "a", name: "a.mp3", dir: false, ext: "mp3"),
-            MediaItem(id: "b", name: "b.wma", dir: false, ext: "wma"),
-            MediaItem(id: "c", name: "c.jpg", dir: false, ext: "jpg"),
-            MediaItem(id: "e", name: "e", dir: false, ext: "")
-        ]
-        XCTAssertEqual(LibraryTreeSummary.audioCount(in: items), 2)
-        XCTAssertEqual(LibraryTreeSummary.emptyHint(audioCount: 0), "空目录")
-        XCTAssertEqual(LibraryTreeSummary.emptyHint(audioCount: 5), "无子目录 · 含 5 个音频，去浏览页查看")
-    }
-
     func testPlaylistSortModesNaturalAndStable() {
         let items = [
             MediaItem(id: "e10", name: "第10集.mp3", dir: false, ext: "mp3"),

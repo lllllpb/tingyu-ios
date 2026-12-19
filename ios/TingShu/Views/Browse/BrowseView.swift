@@ -41,13 +41,12 @@ struct BrowseView: View {
                         bookIntroCard(book, p)
                     }
                     content(p, visible: visible, proxy: proxy)
+                    // 合并操作条参与 VStack 布局（不再用嵌套 safeAreaInset，避免被外层迷你条盖住）
+                    if selecting && !selectedDirIds.isEmpty {
+                        mergeBar(p)
+                    }
                 }
                 .onAppear { bootstrapIfNeeded() }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if selecting && !selectedDirIds.isEmpty {
-                mergeBar(p)
             }
         }
         .background(SwipeBackEnabler(enabled: stack.count <= 1))
@@ -610,8 +609,11 @@ struct BrowseView: View {
             return
         }
         let playable = MediaSorter.audioList(items)
-        guard let idx = playable.firstIndex(where: { $0.id == item.id && $0.name == item.name }) else { return }
-        player.startQueue(items: playable, index: idx, startItemId: item.id, source: src, folder: effectiveCurrentBookName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
+        guard let idx = playable.firstIndex(where: { $0.id == item.id && $0.name == item.name }) else {
+            env.toasts.show("这个目录里没有可播放的音频")
+            return
+        }
+        player.startQueue(items: playable, index: idx, startItemId: item.id, source: src, folder: currentFolderName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
         router.openPlayer()
     }
 
@@ -626,11 +628,11 @@ struct BrowseView: View {
             env.toasts.show("这个目录里没有可播放的音频")
             return
         }
-        player.startQueue(items: playable, index: 0, source: src, folder: effectiveCurrentBookName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
+        player.startQueue(items: playable, index: 0, source: src, folder: currentFolderName, dirId: currentCrumb.id, dirPath: currentCrumb.path)
         router.openPlayer()
     }
 
-    /// 当前目录（或当前所在分卷目录）对应的分卷书。
+    /// 当前目录（或当前所在分卷目录）对应的分卷书；手动合并书按其父目录（parentDirId / parentPath）命中。
     private func matchingVolumeBook(source src: Source) -> Book? {
         let raw = currentCrumb.id
         let normalized = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(raw, sourceId: src.id))
@@ -642,13 +644,35 @@ struct BrowseView: View {
                 return book
             }
         }
-        return store.books.first { book in
+        if let book = store.books.first(where: { book in
             guard book.sourceId == src.id, let volumes = book.volumeDirs else { return false }
             return volumes.contains { volume in
                 let vid = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(volume.dirId, sourceId: src.id))
                 return vid == normalized || volume.dirId == raw
             }
+        }) {
+            return book
         }
+        // 手动合并书的 dirId 是合成值（merge-…），浏览其父目录时按合并记录的 parentDirId / 父目录路径命中整本合并书。
+        for record in store.manualMerges where record.sourceId == src.id {
+            guard let book = store.book(id: record.mergedBookId),
+                  let volumes = book.volumeDirs, !volumes.isEmpty else { continue }
+            if let pid = record.parentDirId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+                let normPid = LibraryRoot.normalizedDirId(MediaResolver.normalizeDirId(pid, sourceId: src.id))
+                if normPid == normalized || pid == raw { return book }
+            }
+            if !currentCrumb.path.isEmpty, !book.dirPath.isEmpty,
+               FolderMergePaths.samePath(book.dirPath, currentCrumb.path) {
+                return book
+            }
+        }
+        return nil
+    }
+
+    /// 当前目录书名的统一口径：已有书记录用 `book.folderName`（与书架起播的 ab/缓存键一致），否则按目录名推导。
+    private var currentFolderName: String {
+        if let book = currentBook, !book.folderName.isEmpty { return book.folderName }
+        return effectiveCurrentBookName
     }
 
     private func playBookQueue(_ book: Book, source src: Source, startItem: MediaItem?) {

@@ -1,5 +1,23 @@
 import Foundation
 
+/// 批量刮削 / 书库目录合并触发的合并请求（复用 `FolderMergeSheet` / `LibraryService.mergeFolders`）。
+struct FolderMergeRequest: Identifiable {
+    let id = UUID()
+    let sourceId: String
+    let parentPath: String
+    let parentName: String
+    let selections: [FolderMergeSelection]
+    let parentDirId: String?
+
+    init(sourceId: String, parentPath: String, parentName: String, selections: [FolderMergeSelection], parentDirId: String? = nil) {
+        self.sourceId = sourceId
+        self.parentPath = parentPath
+        self.parentName = parentName
+        self.selections = selections
+        self.parentDirId = parentDirId
+    }
+}
+
 /// 手动文件夹合并选择项（保持顺序即卷序）。
 struct FolderMergeSelection: Equatable, Hashable, Identifiable, Sendable {
     var dirId: String
