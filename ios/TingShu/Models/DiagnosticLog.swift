@@ -2,11 +2,11 @@ import Foundation
 
 enum AppInfo {
     static let version: String = {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "4.1.1"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "4.2.0"
     }()
 
     static let build: String = {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "4"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "5"
     }()
 
     /// 升级判定用（Android 用 packageInfo.lastUpdateTime）。

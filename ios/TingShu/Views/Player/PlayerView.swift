@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 全屏播放器：封面、缓冲段进度条、倍速、睡眠倒计时 + 延长 10 分钟、书签、AirPlay、片头片尾/选集/更多弹层。
+/// 全屏播放器：一屏舞台（封面 → 进度玻璃卡 → 5 键传输行 → 底部玻璃 dock → 状态行）。
 @MainActor
 struct PlayerView: View {
     @EnvironmentObject private var env: AppEnvironment
@@ -9,6 +9,7 @@ struct PlayerView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var router: AppRouter
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var sheet: PlayerSheetKind?
     @State private var dragDownOffset: CGFloat = 0
@@ -17,31 +18,7 @@ struct PlayerView: View {
         let p = Theme.palette(scheme)
         ZStack {
             Theme.pageBackground(p).ignoresSafeArea()
-            VStack(spacing: 0) {
-                topbar(p)
-                    .contentShape(Rectangle())
-                    .gesture(dismissDrag)
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 18) {
-                        artSection(p)
-                        trackSection(p)
-                        PlayerProgressView(palette: p)
-                        controlsSection(p)
-                        pillsSection(p)
-                        PlayerExtraRow(
-                            sleepTimer: player.sleepTimer,
-                            palette: p,
-                            onBookmarks: { sheet = .bookmarks },
-                            onSleep: { sheet = .sleep },
-                            onExtend: { player.extendSleep() }
-                        )
-                        queueTip(p)
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.top, 6)
-                    .padding(.bottom, 34)
-                }
-            }
+            stage(p)
         }
         .offset(y: dragDownOffset)
         .toolbar(.hidden, for: .navigationBar)
@@ -54,6 +31,37 @@ struct PlayerView: View {
                 .environmentObject(router)
                 .environmentObject(env.covers)
         }
+    }
+
+    // MARK: - 一屏舞台
+
+    private func stage(_ p: ThemePalette) -> some View {
+        GeometryReader { geo in
+            let compact = geo.size.height < 700 || dynamicTypeSize.isAccessibilitySize
+            if compact {
+                ScrollView(showsIndicators: false) {
+                    stageContent(p, fill: false)
+                }
+            } else {
+                stageContent(p, fill: true)
+            }
+        }
+    }
+
+    private func stageContent(_ p: ThemePalette, fill: Bool) -> some View {
+        VStack(spacing: 0) {
+            topbar(p)
+                .contentShape(Rectangle())
+                .gesture(dismissDrag)
+            Spacer(minLength: 6)
+            artSection(p)
+            trackSection(p)
+            Spacer(minLength: 10)
+            bottomBlock(p)
+        }
+        .frame(maxWidth: .infinity, maxHeight: fill ? CGFloat.infinity : nil, alignment: .top)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
     }
 
     // MARK: - 顶部
@@ -73,7 +81,6 @@ struct PlayerView: View {
                 sheet = .more
             }
         }
-        .padding(.horizontal, 18)
         .padding(.top, 6)
         .padding(.bottom, 2)
     }
@@ -133,36 +140,44 @@ struct PlayerView: View {
         return nil
     }
 
+    private var trackSubtitle: String {
+        var parts: [String] = []
+        let folder = player.folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        parts.append(folder.isEmpty ? "小小书房" : folder)
+        if let meta = currentBookMeta, !meta.isEmpty {
+            parts.append(meta)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private func artSection(_ p: ThemePalette) -> some View {
         let title = player.state.title.isEmpty ? "未在播放" : player.state.title
-        return BookCoverView(title: title, coverURL: currentCoverURL, cornerRadius: 20)
-            .frame(maxWidth: 272)
-            .padding(14)
+        return BookCoverView(title: title, coverURL: currentCoverURL, cornerRadius: 22)
+            .frame(maxWidth: 258, maxHeight: 258)
+            .padding(12)
             .glassSurface(.rounded(28), palette: p, scheme: p.scheme, tint: 0.30, elevation: .card)
             .frame(maxWidth: .infinity)
-            .padding(.top, 8)
             .scaleEffect(player.state.playing ? 1.0 : 0.985)
             .animation(.easeInOut(duration: 0.4), value: player.state.playing)
+            .contentTransition(.opacity)
+            .animation(.easeInOut(duration: 0.22), value: player.state.title)
     }
 
     private func trackSection(_ p: ThemePalette) -> some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             Text(player.state.title.isEmpty ? "未在播放" : player.state.title)
-                .font(.system(size: 21, weight: .bold))
+                .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(p.text)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.7)
-            Text(player.folderName.isEmpty ? "小小书房" : player.folderName)
-                .font(.system(size: 13))
+                .contentTransition(.opacity)
+            Text(trackSubtitle)
+                .font(.system(size: 12.5))
                 .foregroundStyle(p.text2)
-                .lineLimit(1)
-            if let meta = currentBookMeta {
-                Text(meta)
-                    .font(.system(size: 12))
-                    .foregroundStyle(p.text3)
-                    .lineLimit(1)
-            }
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.8)
             if !player.state.err.isEmpty {
                 VStack(spacing: 6) {
                     Text(player.state.err)
@@ -184,47 +199,68 @@ struct PlayerView: View {
                     .accessibilityLabel("复制诊断日志")
                 }
                 .padding(.top, 2)
+                .padding(.bottom, 4)
             }
         }
         .frame(maxWidth: .infinity)
+        .animation(.easeInOut(duration: 0.22), value: player.state.title)
     }
 
-    // MARK: - 控制
+    // MARK: - 底部区（进度 / 传输 / dock / 状态行）
 
-    private func controlsSection(_ p: ThemePalette) -> some View {
-        HStack(spacing: 22) {
-            Button {
-                player.cycleSpeed()
-            } label: {
-                Text(TSFormat.speed(player.state.speed))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(p.text)
-                    .frame(minWidth: 48, minHeight: 36)
-                    .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
+    private func bottomBlock(_ p: ThemePalette) -> some View {
+        VStack(spacing: 10) {
+            PlayerProgressView(palette: p)
+            transportSection(p)
+            dockSection(p)
+            statusRow(p)
+        }
+    }
+
+    private func transportSection(_ p: ThemePalette) -> some View {
+        HStack(spacing: 8) {
+            transportButton("backward.end.fill", "上一集", p) {
+                player.previous()
             }
-            .buttonStyle(GlassPressStyle())
-            .accessibilityLabel("倍速")
-
-            controlButton("backward.end.fill", p, 19) { player.previous() }
+            skipButton("−\(Int(store.settings.stepBack))", "快退 \(Int(store.settings.stepBack)) 秒", p) {
+                player.skipBackward()
+            }
             playButton(p)
-            controlButton("forward.end.fill", p, 19) { player.next() }
-
-            SleepButtonView(sleepTimer: player.sleepTimer, palette: p) {
-                sheet = .sleep
+            skipButton("+\(Int(store.settings.stepForward))", "快进 \(Int(store.settings.stepForward)) 秒", p) {
+                player.skipForward()
+            }
+            transportButton("forward.end.fill", "下一集", p) {
+                player.next()
             }
         }
-        .frame(maxWidth: .infinity)
     }
 
-    private func controlButton(_ systemName: String, _ p: ThemePalette, _ size: CGFloat, action: @escaping () -> Void) -> some View {
+    private func transportButton(_ systemName: String, _ hint: String, _ p: ThemePalette, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(p.text)
                 .frame(width: 46, height: 46)
                 .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
         }
         .buttonStyle(GlassPressStyle())
+        .accessibilityLabel(hint)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func skipButton(_ title: String, _ hint: String, _ p: ThemePalette, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .bold).monospacedDigit())
+                .foregroundStyle(p.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(width: 46, height: 46)
+                .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
+        }
+        .buttonStyle(GlassPressStyle())
+        .accessibilityLabel(hint)
+        .frame(maxWidth: .infinity)
     }
 
     private func playButton(_ p: ThemePalette) -> some View {
@@ -248,41 +284,84 @@ struct PlayerView: View {
         }
         .buttonStyle(GlassPressStyle())
         .accessibilityLabel(player.state.playing ? "暂停" : "播放")
+        .frame(maxWidth: .infinity)
     }
 
-    private func pillsSection(_ p: ThemePalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                pill("−\(Int(store.settings.stepBack)) 秒", p, nil) { player.skipBackward() }
-                pill("+\(Int(store.settings.stepForward)) 秒", p, nil) { player.skipForward() }
-                pill(store.settings.loop == .one ? "单集循环" : "顺序播放", p, "repeat") { player.toggleLoop() }
-                pill("选集", p, "list.bullet") { sheet = .chapters }
-                pill("片头片尾", p, "scissors") { sheet = .ab }
+    // MARK: - 次级 dock（一条玻璃导轨，6 等分）
+
+    private var speedIcon: String {
+        UIImage(systemName: "gauge.with.dots.needle.33percent") != nil
+            ? "gauge.with.dots.needle.33percent"
+            : "speedometer"
+    }
+
+    private var loopTitle: String {
+        store.settings.loop == .one ? "单集循环" : "顺序播放"
+    }
+
+    private func dockSection(_ p: ThemePalette) -> some View {
+        HStack(spacing: 0) {
+            dockButton(icon: speedIcon, title: TSFormat.speed(player.state.speed), hint: "倍速", p: p) {
+                player.cycleSpeed()
             }
-            .padding(.horizontal, 2)
-            .padding(.vertical, 2)
+            dockDivider(p)
+            dockButton(icon: "repeat", title: loopTitle, hint: loopTitle, p: p) {
+                player.toggleLoop()
+            }
+            dockDivider(p)
+            dockButton(icon: "list.bullet", title: "选集", hint: "选集", p: p) {
+                sheet = .chapters
+            }
+            dockDivider(p)
+            dockButton(icon: "scissors", title: "片头片尾", hint: "片头片尾", p: p) {
+                sheet = .ab
+            }
+            dockDivider(p)
+            dockButton(icon: "bookmark", title: "书签", hint: "书签", p: p) {
+                sheet = .bookmarks
+            }
+            dockDivider(p)
+            SleepDockButton(sleepTimer: player.sleepTimer, palette: p) {
+                sheet = .sleep
+            }
         }
+        .padding(.vertical, 8)
+        .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
     }
 
-    private func pill(_ title: String, _ p: ThemePalette, _ icon: String?, action: @escaping () -> Void) -> some View {
+    private func dockDivider(_ p: ThemePalette) -> some View {
+        Rectangle()
+            .fill(p.line.opacity(0.6))
+            .frame(width: 1, height: 22)
+    }
+
+    private func dockButton(icon: String, title: String, hint: String, p: ThemePalette, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
-                }
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             .foregroundStyle(p.text)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
-            .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
         .buttonStyle(GlassPressStyle())
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel(hint)
     }
 
-    private func queueTip(_ p: ThemePalette) -> some View {
+    // MARK: - 状态行
+
+    private var currentAB: ABConfig {
+        guard let src = player.currentSource else { return ABConfig() }
+        return store.abConfig(srcId: src.id, folder: player.folderName)
+    }
+
+    private var queueTipText: String {
         var parts: [String] = []
         if player.queue.count > 0, player.queueIndex >= 0 {
             parts.append("第 \(player.queueIndex + 1) / \(player.queue.count) 集")
@@ -290,15 +369,17 @@ struct PlayerView: View {
         let ab = currentAB
         if ab.intro > 0 { parts.append("片头 \(Int(ab.intro))s") }
         if ab.outro > 0 { parts.append("片尾 \(Int(ab.outro))s") }
-        return Text(parts.joined(separator: " · "))
-            .font(.system(size: 11.5))
-            .foregroundStyle(p.text3)
-            .frame(maxWidth: .infinity, alignment: .center)
+        return parts.joined(separator: " · ")
     }
 
-    private var currentAB: ABConfig {
-        guard let src = player.currentSource else { return ABConfig() }
-        return store.abConfig(srcId: src.id, folder: player.folderName)
+    private func statusRow(_ p: ThemePalette) -> some View {
+        PlayerStatusRow(
+            sleepTimer: player.sleepTimer,
+            palette: p,
+            queueTip: queueTipText,
+            onSleep: { sheet = .sleep },
+            onExtend: { player.extendSleep() }
+        )
     }
 
     // MARK: - 下滑收起
@@ -322,6 +403,99 @@ struct PlayerView: View {
     }
 }
 
+// MARK: - 睡眠 dock 项（仅睡眠状态变化时局部刷新）
+
+@MainActor
+private struct SleepDockButton: View {
+    @ObservedObject var sleepTimer: SleepTimerController
+    let palette: ThemePalette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: "timer")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(sleepTimer.isActive ? palette.accent : palette.text)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressStyle())
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel("睡眠定时")
+    }
+
+    private var title: String {
+        guard sleepTimer.isActive else { return "睡眠" }
+        if sleepTimer.stopAfterEpisode { return "播完停" }
+        return TSFormat.mmss(sleepTimer.remaining)
+    }
+}
+
+// MARK: - 状态行（睡眠 chip/+10 或队列文案 + AirPlay）
+
+@MainActor
+private struct PlayerStatusRow: View {
+    @ObservedObject var sleepTimer: SleepTimerController
+    let palette: ThemePalette
+    let queueTip: String
+    let onSleep: () -> Void
+    let onExtend: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if sleepTimer.isActive {
+                HStack(spacing: 6) {
+                    Button(action: onSleep) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "moon.zzz.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(sleepLabel)
+                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .glassSurface(.capsule, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
+                    }
+                    .buttonStyle(GlassPressStyle())
+                    .accessibilityLabel("睡眠定时")
+
+                    Button(action: onExtend) {
+                        Text("+10 分")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.onAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(palette.accent))
+                    }
+                    .buttonStyle(GlassPressStyle())
+                    .accessibilityLabel("延长 10 分钟")
+                }
+            } else {
+                Text(queueTip)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(palette.text3)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Spacer(minLength: 0)
+            AirPlayRouteButton(tint: palette.text)
+        }
+        .frame(height: 28)
+    }
+
+    private var sleepLabel: String {
+        if sleepTimer.stopAfterEpisode { return "播完本集停" }
+        return TSFormat.mmss(sleepTimer.remaining)
+    }
+}
+
 // MARK: - 进度条（缓冲段 + 拖动）
 
 @MainActor
@@ -342,18 +516,18 @@ struct PlayerProgressView: View {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 ZStack(alignment: .leading) {
-                    Capsule().fill(palette.line).frame(height: 4)
-                    Capsule().fill(palette.accent.opacity(0.28)).frame(width: width * bufRatio, height: 4)
-                    Capsule().fill(palette.accent).frame(width: width * ratio, height: 4)
+                    Capsule().fill(palette.line).frame(height: 5)
+                    Capsule().fill(palette.accent.opacity(0.28)).frame(width: width * bufRatio, height: 5)
+                    Capsule().fill(palette.accent).frame(width: width * ratio, height: 5)
                     ZStack {
                         Circle().fill(.ultraThinMaterial)
                         Circle().fill(palette.accent.opacity(0.85))
                         Circle().strokeBorder(Glass.rimGradient(palette: palette, scheme: palette.scheme), lineWidth: 1)
                     }
-                    .frame(width: 12, height: 12)
-                    .scaleEffect(dragPos == nil ? 1 : 16.0 / 12.0)
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(dragPos == nil ? 1 : 18.0 / 14.0)
                     .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.7), value: dragPos == nil)
-                    .offset(x: max(0, min(width - 12, width * ratio - 6)))
+                    .offset(x: max(0, min(width - 14, width * ratio - 7)))
                     .shadow(color: palette.shadowSoft, radius: 3, x: 0, y: 1)
                 }
                 .frame(maxHeight: .infinity, alignment: .center)
@@ -373,101 +547,18 @@ struct PlayerProgressView: View {
                         }
                 )
             }
-            .frame(height: 26)
+            .frame(height: 28)
             HStack {
                 Text(TSFormat.mmss(pos))
+                    .foregroundStyle(palette.text2)
                 Spacer()
                 Text(TSFormat.mmss(dur))
+                    .foregroundStyle(palette.text3)
             }
             .font(.system(size: 11, weight: .medium).monospacedDigit())
-            .foregroundStyle(palette.text3)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(palette.card))
-        .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
-    }
-}
-
-// MARK: - 睡眠按钮 / 睡眠状态 chip
-
-@MainActor
-struct SleepButtonView: View {
-    @ObservedObject var sleepTimer: SleepTimerController
-    let palette: ThemePalette
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: "timer")
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(sleepTimer.isActive ? palette.accent : palette.text)
-                .frame(width: 46, height: 46)
-                .glassSurface(.circle, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
-        }
-        .buttonStyle(GlassPressStyle())
-        .accessibilityLabel("睡眠定时")
-    }
-}
-
-/// 书签入口 + 睡眠倒计时（含 +10 分钟）+ AirPlay 路由按钮。
-@MainActor
-struct PlayerExtraRow: View {
-    @ObservedObject var sleepTimer: SleepTimerController
-    let palette: ThemePalette
-    let onBookmarks: () -> Void
-    let onSleep: () -> Void
-    let onExtend: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Button(action: onBookmarks) {
-                Label("书签", systemImage: "bookmark")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .glassSurface(.capsule, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
-            }
-            .buttonStyle(GlassPressStyle())
-
-            if sleepTimer.isActive {
-                HStack(spacing: 6) {
-                    Button(action: onSleep) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "moon.zzz.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(sleepLabel)
-                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                        }
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .glassSurface(.capsule, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
-                    }
-                    .buttonStyle(GlassPressStyle())
-
-                    Button(action: onExtend) {
-                        Text("+10 分")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(palette.accent))
-                    }
-                    .buttonStyle(GlassPressStyle())
-                }
-            }
-
-            Spacer(minLength: 0)
-
-            AirPlayRouteButton(tint: palette.text)
-        }
-        .frame(height: 44)
-    }
-
-    private var sleepLabel: String {
-        if sleepTimer.stopAfterEpisode { return "播完本集停" }
-        return TSFormat.mmss(sleepTimer.remaining)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .glassSurface(.rounded(22), palette: palette, scheme: palette.scheme, tint: 0.30, elevation: .chrome)
     }
 }
