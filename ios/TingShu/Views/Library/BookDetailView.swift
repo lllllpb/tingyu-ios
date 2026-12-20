@@ -136,10 +136,9 @@ struct BookDetailView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(p.text)
                     .frame(width: 40, height: 40)
-                    .background(Circle().fill(p.card))
-                    .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                    .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassPressStyle())
             .accessibilityLabel("返回")
 
             Spacer(minLength: 0)
@@ -1056,13 +1055,12 @@ private struct BookPrimaryPlayButton: View {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
             }
-            .foregroundStyle(palette.text)
+            .foregroundStyle(palette.onAccent)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
-            .background(Capsule().fill(palette.card))
-            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+            .glassAccent(.capsule, palette: palette, scheme: palette.scheme, elevation: .card)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel(title)
     }
 

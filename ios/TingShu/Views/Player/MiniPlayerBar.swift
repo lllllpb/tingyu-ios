@@ -39,7 +39,7 @@ struct MiniPlayerBar: View {
                     }
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GlassPressStyle())
                 .accessibilityLabel("展开播放器")
 
                 miniButton("list.bullet", p, "选集") { showChapters = true }
@@ -50,9 +50,9 @@ struct MiniPlayerBar: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(p.onAccent)
                         .frame(width: 36, height: 36)
-                        .background(Circle().fill(p.accent))
+                        .glassAccent(.circle, palette: p, scheme: scheme, elevation: .chrome)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(GlassPressStyle())
                 .accessibilityLabel(st.playing ? "暂停" : "播放")
                 miniButton("forward.end.fill", p, "下一集") { player.next() }
             }
@@ -62,7 +62,7 @@ struct MiniPlayerBar: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(p.line.opacity(0.6))
-                    Capsule().fill(p.accent)
+                    Capsule().fill(LinearGradient(colors: [p.accent, p.accent.opacity(0.7)], startPoint: .leading, endPoint: .trailing))
                         .frame(width: geo.size.width * CGFloat(ratio))
                 }
             }
@@ -70,10 +70,8 @@ struct MiniPlayerBar: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 7)
         }
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(p.line.opacity(0.8), lineWidth: 1))
         .clipShape(Capsule())
-        .shadow(color: p.shadowMini, radius: 20, x: 0, y: 8)
+        .glassSurface(.capsule, palette: p, scheme: scheme, tint: 0.42, elevation: .floating)
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         .sheet(isPresented: $showChapters) {
@@ -95,7 +93,7 @@ struct MiniPlayerBar: View {
                 .frame(width: 32, height: 40)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel(hint)
     }
 

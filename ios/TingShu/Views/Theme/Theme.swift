@@ -84,13 +84,38 @@ enum Theme {
         scheme == .dark ? dark : light
     }
 
-    /// 页面背景：浅色顶部渐变 → 页面底色（参考图方向，统一各页视觉）。
+    /// 页面背景：原线性渐变 + 2 个静态大号色斑（让清玻璃有内容可弯，不做动画）。
     static func pageBackground(_ p: ThemePalette) -> some View {
-        LinearGradient(
-            colors: [p.topWash, p.bg, p.bg],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        ZStack {
+            LinearGradient(
+                colors: [p.topWash, p.bg, p.bg],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            // 固定尺寸色斑靠边对齐、中心渐隐，不随屏幕尺寸量测。
+            RadialGradient(
+                colors: [p.accent.opacity(p.scheme == .dark ? 0.12 : 0.10), Color.clear],
+                center: .center,
+                startRadius: 0,
+                endRadius: 230
+            )
+            .frame(width: 460, height: 460)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .offset(x: -40, y: 20)
+
+            RadialGradient(
+                colors: [
+                    Color(hex: p.scheme == .dark ? 0x1E2A22 : 0xF3E7D3).opacity(p.scheme == .dark ? 0.6 : 0.55),
+                    Color.clear
+                ],
+                center: .center,
+                startRadius: 0,
+                endRadius: 280
+            )
+            .frame(width: 560, height: 560)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .offset(x: -120)
+        }
     }
 }
 

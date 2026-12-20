@@ -923,8 +923,7 @@ struct BrowseView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .glassSurface(.rounded(Theme.rSm), palette: p, scheme: p.scheme, tint: 0.45, elevation: .floating)
         .padding(.horizontal, 14)
         .padding(.bottom, 8)
     }

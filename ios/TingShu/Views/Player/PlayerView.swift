@@ -84,10 +84,9 @@ struct PlayerView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(p.text)
                 .frame(width: 38, height: 38)
-                .background(Circle().fill(p.card))
-                .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel(hint)
     }
 
@@ -139,9 +138,7 @@ struct PlayerView: View {
         return BookCoverView(title: title, coverURL: currentCoverURL, cornerRadius: 20)
             .frame(maxWidth: 272)
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(p.card))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(p.line, lineWidth: 1))
-            .shadow(color: p.shadowBook, radius: 22, x: 0, y: 12)
+            .glassSurface(.rounded(28), palette: p, scheme: p.scheme, tint: 0.30, elevation: .card)
             .frame(maxWidth: .infinity)
             .padding(.top, 8)
             .scaleEffect(player.state.playing ? 1.0 : 0.985)
@@ -203,10 +200,9 @@ struct PlayerView: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(p.text)
                     .frame(minWidth: 48, minHeight: 36)
-                    .background(Capsule().fill(p.card))
-                    .overlay(Capsule().strokeBorder(p.line, lineWidth: 1))
+                    .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassPressStyle())
             .accessibilityLabel("倍速")
 
             controlButton("backward.end.fill", p, 19) { player.previous() }
@@ -226,10 +222,9 @@ struct PlayerView: View {
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(p.text)
                 .frame(width: 46, height: 46)
-                .background(Circle().fill(p.card))
-                .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
     }
 
     private func playButton(_ p: ThemePalette) -> some View {
@@ -237,9 +232,6 @@ struct PlayerView: View {
             player.togglePlayPause()
         } label: {
             ZStack {
-                Circle()
-                    .fill(LinearGradient(colors: [p.accent, p.accent.opacity(0.82)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 68, height: 68)
                 if player.isBuffering && !player.state.ready {
                     ProgressView()
                         .tint(p.onAccent)
@@ -251,9 +243,10 @@ struct PlayerView: View {
                         .offset(x: player.state.playing ? 0 : 2)
                 }
             }
-            .shadow(color: p.shadowBook, radius: 16, x: 0, y: 8)
+            .frame(width: 68, height: 68)
+            .glassAccent(.circle, palette: p, scheme: p.scheme, elevation: .card)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel(player.state.playing ? "暂停" : "播放")
     }
 
@@ -284,10 +277,9 @@ struct PlayerView: View {
             .foregroundStyle(p.text)
             .padding(.horizontal, 13)
             .padding(.vertical, 9)
-            .background(Capsule().fill(p.card))
-            .overlay(Capsule().strokeBorder(p.line, lineWidth: 1))
+            .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
     }
 
     private func queueTip(_ p: ThemePalette) -> some View {
@@ -338,6 +330,7 @@ struct PlayerProgressView: View {
     @EnvironmentObject private var player: AudioPlayerController
     /// 只订阅播放时钟（≤2Hz），不带动整页刷新。
     @EnvironmentObject private var clock: PlaybackClock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragPos: Double?
 
     var body: some View {
@@ -352,11 +345,16 @@ struct PlayerProgressView: View {
                     Capsule().fill(palette.line).frame(height: 4)
                     Capsule().fill(palette.accent.opacity(0.28)).frame(width: width * bufRatio, height: 4)
                     Capsule().fill(palette.accent).frame(width: width * ratio, height: 4)
-                    Circle()
-                        .fill(palette.accent)
-                        .frame(width: 12, height: 12)
-                        .offset(x: max(0, min(width - 12, width * ratio - 6)))
-                        .shadow(color: palette.shadowSoft, radius: 3, x: 0, y: 1)
+                    ZStack {
+                        Circle().fill(.ultraThinMaterial)
+                        Circle().fill(palette.accent.opacity(0.85))
+                        Circle().strokeBorder(Glass.rimGradient(palette: palette, scheme: palette.scheme), lineWidth: 1)
+                    }
+                    .frame(width: 12, height: 12)
+                    .scaleEffect(dragPos == nil ? 1 : 16.0 / 12.0)
+                    .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.7), value: dragPos == nil)
+                    .offset(x: max(0, min(width - 12, width * ratio - 6)))
+                    .shadow(color: palette.shadowSoft, radius: 3, x: 0, y: 1)
                 }
                 .frame(maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
@@ -405,10 +403,9 @@ struct SleepButtonView: View {
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(sleepTimer.isActive ? palette.accent : palette.text)
                 .frame(width: 46, height: 46)
-                .background(Circle().fill(palette.card))
-                .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                .glassSurface(.circle, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel("睡眠定时")
     }
 }
@@ -430,10 +427,9 @@ struct PlayerExtraRow: View {
                     .foregroundStyle(palette.text)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Capsule().fill(palette.card))
-                    .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+                    .glassSurface(.capsule, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassPressStyle())
 
             if sleepTimer.isActive {
                 HStack(spacing: 6) {
@@ -447,9 +443,9 @@ struct PlayerExtraRow: View {
                         .foregroundStyle(palette.accent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                        .background(Capsule().fill(palette.accentTint))
+                        .glassSurface(.capsule, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GlassPressStyle())
 
                     Button(action: onExtend) {
                         Text("+10 分")
@@ -459,7 +455,7 @@ struct PlayerExtraRow: View {
                             .padding(.vertical, 6)
                             .background(Capsule().fill(palette.accent))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GlassPressStyle())
                 }
             }
 

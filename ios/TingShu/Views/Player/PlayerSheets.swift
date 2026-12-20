@@ -52,9 +52,9 @@ struct PlaybackSheetHeader: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.text2)
                     .frame(width: 32, height: 32)
-                    .background(Circle().fill(palette.card))
+                    .glassSurface(.circle, palette: palette, scheme: palette.scheme, tint: 0.35, elevation: .chrome)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassPressStyle())
             .accessibilityLabel("关闭")
         }
         .padding(.horizontal, 18)

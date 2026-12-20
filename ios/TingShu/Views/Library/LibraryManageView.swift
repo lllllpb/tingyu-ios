@@ -110,10 +110,9 @@ struct LibraryManageView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(p.text)
                     .frame(width: 38, height: 38)
-                    .background(Circle().fill(p.card))
-                    .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                    .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(GlassPressStyle())
             .accessibilityLabel("添加来源")
         }
         .padding(.top, 4)
@@ -376,12 +375,11 @@ struct LibraryManageView: View {
             Label(title, systemImage: systemImage)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(p.text)
-                .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
-                .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
-                .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
     }
 }
 

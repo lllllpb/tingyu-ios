@@ -29,6 +29,7 @@ final class ToastCenter: ObservableObject {
 struct ToastOverlay: View {
     @EnvironmentObject private var toasts: ToastCenter
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let p = Theme.palette(scheme)
@@ -37,17 +38,16 @@ struct ToastOverlay: View {
                 Text(message)
                     .font(.footnote.weight(.medium))
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(p.bg)
+                    .foregroundStyle(p.text)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Capsule(style: .continuous).fill(p.text.opacity(0.92)))
-                    .shadow(color: p.shadowSoft, radius: 12, x: 0, y: 6)
+                    .glassSurface(.capsule, palette: p, scheme: scheme, tint: 0.55, elevation: .floating)
                     .padding(.horizontal, 32)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .opacity))
             }
         }
         .padding(.bottom, 104)
-        .animation(.easeInOut(duration: 0.2), value: toasts.message)
+        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.8), value: toasts.message)
         .allowsHitTesting(false)
     }
 }

@@ -119,10 +119,9 @@ struct HomeView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(p.text)
                 .frame(width: 38, height: 38)
-                .background(Circle().fill(p.card))
-                .overlay(Circle().strokeBorder(p.line, lineWidth: 1))
+                .glassSurface(.circle, palette: p, scheme: p.scheme, tint: 0.3, elevation: .chrome)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(GlassPressStyle())
         .accessibilityLabel(hint)
     }
 
@@ -149,8 +148,7 @@ struct HomeView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).fill(p.card))
-        .overlay(RoundedRectangle(cornerRadius: Theme.rSm, style: .continuous).strokeBorder(p.line, lineWidth: 1))
+        .glassSurface(.capsule, palette: p, scheme: p.scheme, tint: 0.35, elevation: .chrome)
     }
 
     private func refreshLibrary() {
@@ -604,9 +602,7 @@ private struct ContinueHero: View {
                     .foregroundStyle(palette.accent)
             }
             .padding(14)
-            .background(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).fill(palette.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.rMd, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
-            .shadow(color: palette.shadowSoft, radius: 14, x: 0, y: 6)
+            .glassSurface(.rounded(Theme.rMd), palette: palette, scheme: palette.scheme, tint: 0.45, elevation: .card)
             .opacity(busy ? 0.6 : 1)
         }
         .buttonStyle(.plain)
