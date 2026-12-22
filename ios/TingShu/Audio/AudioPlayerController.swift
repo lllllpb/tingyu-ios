@@ -97,6 +97,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     deinit {
+        for observer in audioObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         // 兜底释放本地文件夹 security-scoped 访问（正常路径在 stop()/playIndex() 释放）
         if localScopedActive { localScopedURL?.stopAccessingSecurityScopedResource() }
     }
@@ -104,15 +107,17 @@ final class AudioPlayerController: NSObject, ObservableObject {
     // MARK: - 音频会话 / 远程控制
 
     func configureAudioSession() {
-        // 通知只注册一次（切多次专辑不会叠加回调），且统一投递到主队列（M1.1）
-        if !audioSessionConfigured {
-            audioSessionConfigured = true
-            let session = AVAudioSession.sharedInstance()
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || session.mode != .spokenAudio {
             do {
                 try session.setCategory(.playback, mode: .spokenAudio, options: [])
             } catch {
                 log.append("音频会话配置失败: \(error.localizedDescription)")
             }
+        }
+        // 通知只注册一次（切多次专辑不会叠加回调），且统一投递到主队列（M1.1）
+        if !audioSessionConfigured {
+            audioSessionConfigured = true
             let center = NotificationCenter.default
             audioObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
                 Task { @MainActor in self?.handleInterruption(note) }
@@ -122,7 +127,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             })
         }
         do {
-            try AVAudioSession.sharedInstance().setActive(true)
+            try session.setActive(true)
         } catch {
             log.append("音频会话激活失败: \(error.localizedDescription)")
         }
@@ -241,6 +246,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
     /// `seekTo`：书签回跳等场景直接指定起播位置（跳过续听判定）。
     func playIndex(_ index: Int, forceIntro: Bool = false, seekTo: Double? = nil) {
         guard index >= 0, index < queue.count, let source = currentSource else { return }
+        // 冷启动 restoreLastSession 后从迷你条 / 全屏播放器 / 当前书详情主按钮直接起播不经过 startQueue，
+        // 必须在 playIndex 入口保证 .playback 会话激活与锁屏远程控制注册，否则退后台会被系统静音挂起。
+        configureAudioSession()
+        setupRemoteCommands()
         flushProgress()
         restoredOnly = false
         endLocalAccess()
@@ -287,6 +296,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
         persistQueueSnapshot()
         store.addRecent(item: item, srcId: source.id, srcName: source.name, folder: folderName, dirId: currentDirId, dirPath: currentDirPath)
+        updateNowPlaying()
         // APK ensureCover：未刮过的专辑在播放时静默补一次封面，不阻塞起播
         ensureCoverIfNeeded(source: source)
 
@@ -569,6 +579,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
         b.onTimeUpdate = { [weak self] pos, dur in
             Task { @MainActor in self?.handleTimeUpdate(pos: pos, dur: dur, token: token) }
         }
+        if !userPaused {
+            configureAudioSession()
+        }
         backend = b
         b.load(url: url, startAt: startPos, speed: speed, autoPlay: !userPaused)
         state.ready = false
@@ -762,6 +775,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     func resume() {
         guard let backend else { return }
+        configureAudioSession()
+        setupRemoteCommands()
         let pausedFor = pauseStartedAt.map { Date().timeIntervalSince($0) } ?? 0
         let target = PlaybackPolicy.resumePosition(pos: backend.currentTime, pausedFor: pausedFor)
         userPaused = false
@@ -790,6 +805,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
             restartFromResolve()
             return
         }
+        configureAudioSession()
+        setupRemoteCommands()
         let pos = clock.livePos
         backend.seek(to: pos)
         backend.play()
@@ -1152,6 +1169,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 pausedBySystem = true
                 backend?.pause()
                 state.playing = false
+                updateNowPlaying()
                 log.append("系统打断，自动暂停")
             }
         } else if type == .ended {
@@ -1159,8 +1177,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             if pausedBySystem && !userPaused && options.contains(.shouldResume) {
                 pausedBySystem = false
+                configureAudioSession()
                 backend?.play()
                 state.playing = true
+                updateNowPlaying()
                 log.append("系统打断结束，自动恢复")
             }
         }

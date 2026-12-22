@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import TingShu
 
@@ -200,5 +201,52 @@ final class LibraryAppStoreTests: XCTestCase {
         XCTAssertEqual(removed?.previousBooks.count, 2)
         XCTAssertEqual(Set(reloaded.books.map { $0.id }), Set(["s1|d1", "s1|d2"]))
         XCTAssertNil(reloaded.manualMerge(bookId: mergedBook.id))
+    }
+
+    @MainActor
+    func testRestoredSessionTogglePlayPauseConfiguresPlaybackAudioSession() throws {
+        let (store, _, root) = makeStore(prefix: "ts-bg-session")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = AVAudioSession.sharedInstance()
+        if (try? session.setCategory(.soloAmbient, mode: .default, options: [])) != nil {
+            XCTAssertEqual(session.category, .soloAmbient)
+        }
+
+        let audioFile = root.appendingPathComponent("001.wav")
+        try Data().write(to: audioFile)
+        store.addSource(Source(id: "s-local", type: .local, name: "本地"))
+        store.setAlbumMeta(
+            AlbumMeta(srcId: "s-local", srcName: "本地", id: "d1", path: root.path, name: "测试书"),
+            srcId: "s-local",
+            folderId: "d1"
+        )
+        let item = MediaItem(id: "i1", name: "001.wav", dir: false, path: audioFile.path, size: 0, mtime: 0, ext: "wav")
+        store.saveQueue(QueueSnapshot(srcId: "s-local", folder: "测试书", idx: 0, dirId: "d1", dirPath: root.path, items: [item]))
+
+        let log = DiagnosticLog()
+        let cache = AudioCacheManager(root: root.appendingPathComponent("cache", isDirectory: true))
+        let quark = QuarkClient(log: log)
+        let resolver = MediaResolver(quark: quark)
+        let proxy = LocalCacheProxy(cache: cache, quark: quark, log: log)
+        let player = AudioPlayerController(
+            store: store,
+            resolver: resolver,
+            proxy: proxy,
+            cache: cache,
+            log: log,
+            sleepTimer: SleepTimerController()
+        )
+        defer {
+            player.stop()
+            proxy.stop()
+        }
+
+        player.restoreLastSession()
+        XCTAssertEqual(player.queue.count, 1)
+
+        // 冷启动后直接点底部迷你播放器播放（togglePlayPause -> playIndex）必须切换为 .playback/.spokenAudio
+        player.togglePlayPause()
+        XCTAssertEqual(session.category, .playback)
+        XCTAssertEqual(session.mode, .spokenAudio)
     }
 }
